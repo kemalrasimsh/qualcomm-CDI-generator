@@ -144,6 +144,93 @@ entry, and requesting `linux.org/audio=audio` is what bind-mounts it.
 Each socket is bind-mounted `nosuid,noexec,rw,bind` — read-write because a
 socket is useless to a client that cannot write to it.
 
+##### The container environment
+
+The `audio` and `display` devices emit the variables a client needs to find the
+socket that was mounted, so a stock image connects with no extra configuration
+on the `docker run` command line:
+
+| Variable | Named by |
+|----------|----------|
+| `PULSE_SERVER` | the device mounting a single `pulse/native` socket |
+| `PIPEWIRE_REMOTE` | the device mounting a single `pipewire-*` socket |
+| `WAYLAND_DISPLAY` | the device mounting a single `wayland-*` socket |
+| `XDG_RUNTIME_DIR` | every device that names one of the above, **and `<class>:all`** |
+
+The first three name one socket each, so only a device that hands over one
+socket carries them; `<class>:all` hands over every socket of its class and
+carries `XDG_RUNTIME_DIR` alone.
+
+**The variables are on the devices, not on the spec.** Each is carried by the
+device that mounts the socket it names, and the value carries that socket's
+index — the same one the device name carries — so asking for one device is what
+points the container at its own socket:
+
+| Device | Variables |
+|--------|-----------|
+| `display0` | `WAYLAND_DISPLAY=wayland-0`, `XDG_RUNTIME_DIR=/run` |
+| `display1` | `WAYLAND_DISPLAY=wayland-1`, `XDG_RUNTIME_DIR=/run` |
+| `audio0` | `PULSE_SERVER=unix:/run/pulse/native`, `XDG_RUNTIME_DIR=/run` |
+| `audio1` | `PIPEWIRE_REMOTE=/run/pipewire/pipewire-0`, `XDG_RUNTIME_DIR=/run` |
+| `display:all` | `XDG_RUNTIME_DIR=/run` |
+| `audio:all` | `XDG_RUNTIME_DIR=/run` |
+
+No socket variable is left at spec level, so a container is never told about a
+session's socket it was not handed: a variable and the mount it points at
+arrive together or not at all. (`MACHINE_NAME` is not a socket variable and
+stays on the spec, where every class shares it.)
+
+**`<class>:all` names no socket.** It hands over every socket of its class, and
+each of these variables holds one value — so a variable on it could only name
+one of the sockets it mounts and say nothing about the rest. The one it named
+would be the lowest session's rather than the one the container wants, with
+nothing on the device to say a choice had been made at all, so a container given
+three Wayland sessions and told `WAYLAND_DISPLAY=wayland-0` would read that as
+the display to use.
+
+So `<class>:all` mounts them and leaves the choice to whoever asked for all of
+them: either set the variable on the `docker run` command line, or ask for the
+per-socket device instead, which names its own.
+
+`XDG_RUNTIME_DIR` stays on it, being the one variable that is not a choice
+between the sockets — it is the directory all of them were mounted in, the same
+value whichever is used, and a client resolving a relative name still needs it
+to land on the mount.
+
+```console
+# Hands over every display, names none: pick one on the command line
+# docker run --device linux.org/display=display:all -e WAYLAND_DISPLAY=wayland-1 ...
+
+# Hands over one display and names it
+# docker run --device linux.org/display=display1 ...
+```
+
+The value is derived from the container path the socket was mounted at, which
+is the path the spec hands over, numbered or suffixed as it was mounted:
+
+```
+PULSE_SERVER=unix:/run/pulse/native
+PIPEWIRE_REMOTE=/run/pipewire/pipewire-0
+WAYLAND_DISPLAY=wayland-0
+XDG_RUNTIME_DIR=/run
+```
+
+`WAYLAND_DISPLAY` carries the mounted socket's basename and `XDG_RUNTIME_DIR`
+the directory it was mounted in; a Wayland client resolves the one against the
+other, so the two together name exactly the mounted socket. The basename is the
+container-side one, which is numbered from zero, so the first display of the
+host is `wayland-0` whatever its compositor called it.
+
+**A value already set in the generator's environment takes priority** over the
+derived one, for a target whose servers listen somewhere this does not expect.
+Such a value is the host's answer for the whole run, so every device naming
+that variable carries it rather than deriving one per socket.
+
+A variable is only emitted for a socket that is actually there: a host running
+PulseAudio and no PipeWire gets no `PIPEWIRE_REMOTE`. The camera socket is named
+by no variable, so its device carries none — not even `XDG_RUNTIME_DIR` — and no
+other class sets one.
+
 ##### Where the sockets are looked for
 
 Each class is searched for system-wide under `/run` first and in the per-user
@@ -237,8 +324,9 @@ suffixed rather than shadowing it:
 
 No session's socket is lost, none is shadowed, and every one of them still sits
 in the directory a client looks in. The unsuffixed path goes to the lowest-uid
-session, so it is stable across runs, and a container wanting another is pointed
-at it with `PULSE_SERVER=unix:/run/pulse/native-1`.
+session, so it is stable across runs, and a container wanting another asks for
+the device mounting it, `audio1`, which names it with
+`PULSE_SERVER=unix:/run/pulse/native-1` itself.
 
 The camera socket is neither numbered nor suffixed; a host that manages to serve
 one basename twice gets the later mount shadowing the earlier, which is logged.
@@ -250,11 +338,16 @@ own** — `audio0`, `display0` and upwards — because a host can run several of
 each, one per session, and a container asking for a display is asking for one of
 them, not for every display on the machine.
 
+Each of those devices carries the variables naming its own socket, which is
+what makes asking for one of them enough (see
+[The container environment](#the-container-environment)): `display1` sets
+`WAYLAND_DISPLAY=wayland-1` and says nothing about `wayland-0`.
+
 A class with a single socket, which is every ordinary target, names it after the
 class itself, so `linux.org/display=display` is still what a stock image asks
-for. `display:all` and `audio:all` carry every socket of the class at once.
-`camera` has one system-wide socket and no sessions to tell apart, so the class
-name is already the name of the only device there is.
+for. `display:all` and `audio:all` carry every socket of the class at once, but
+name no socket. `camera` has one system-wide socket and no sessions to tell
+apart, so the class name is already the name of the only device there is.
 
 ```shell
 # docker run --device qualcomm.com/camera=camera --device linux.org/audio=audio \
@@ -554,12 +647,25 @@ You can then pass one or more of the above entries to the runtime:
 ```shell
 (cdi) root@ventunoq:~# docker run --network host --device qualcomm.com/gpu=renderD128 --device=qualcomm.com/fastrpc-cdsp=fastrpc-cdsp:all --rm -it aiml-container:latest /bin/bash
 ```
-When using a CDI device, the container will automatically get additional metadata, for example the `MACHINE_NAME` environment variable:
+When using a CDI device, the container will automatically get additional metadata: the `MACHINE_NAME` environment variable, and for the `audio` and `display` classes the variables that name the mounted socket (see [The container environment](#the-container-environment)):
 ```shell
 (cdi) root@ventunoq:~# docker run --network host --device=qualcomm.com/fastrpc-cdsp=fastrpc-cdsp:all --rm -it aiml-container:latest /bin/bash
 root@container:/# env | grep MACHINE
 MACHINE_NAME=Arduino Monza
 ```
+
+```shell
+(cdi) root@ventunoq:~# docker run --network host --device linux.org/display=display --device linux.org/audio=audio --rm -it mycontainer /bin/bash
+root@container:/# env | grep -E 'WAYLAND|PULSE|XDG'
+WAYLAND_DISPLAY=wayland-0
+XDG_RUNTIME_DIR=/run
+PULSE_SERVER=unix:/run/pulse/native
+```
+
+Those are the devices that hand over one socket each. `display:all` and
+`audio:all` mount every socket of their class and name none of them, so a
+container asking for one of those gets `XDG_RUNTIME_DIR` and picks its socket
+itself (see [The container environment](#the-container-environment)).
 
 To generate only the fastrpc classes. Note that a scoped run probes only the
 classes it was asked for — the GPU, video and heap nodes are not looked at:

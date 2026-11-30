@@ -1455,3 +1455,222 @@ class SocketClassTests(unittest.TestCase):
                     for mount in device["containerEdits"].get("mounts", []):
                         self.assertNotIn("/run/user/", mount["containerPath"],
                                          path.name)
+
+
+class SocketEnvTests(unittest.TestCase):
+    """Tests for the variables a socket device points its clients at."""
+
+    def setUp(self):
+        # The generator's own environment takes priority over the derived
+        # value, so clear the four it reads before deriving anything.
+        for name in ("PULSE_SERVER", "PIPEWIRE_REMOTE", "WAYLAND_DISPLAY",
+                     "XDG_RUNTIME_DIR"):
+            patcher = mock.patch.dict(os.environ, {}, clear=False)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+            os.environ.pop(name, None)
+
+    def _device_env(self, cdiclass, sockets):
+        """Map every device of a class to the variables it carries."""
+        return {device["name"]: device["containerEdits"].get("env", [])
+                for device in gen.generate_sockets_cdi(cdiclass, sockets)}
+
+    def test_a_socket_names_itself_to_its_clients(self):
+        # The value is the container path the socket was mounted at, which is
+        # what the device hands over.
+        self.assertEqual(
+            gen.socket_env_entries("/run/pulse/native"),
+            ["PULSE_SERVER=unix:/run/pulse/native", "XDG_RUNTIME_DIR=/run"])
+        self.assertEqual(
+            gen.socket_env_entries("/run/pipewire/pipewire-0"),
+            ["PIPEWIRE_REMOTE=/run/pipewire/pipewire-0",
+             "XDG_RUNTIME_DIR=/run"])
+        # WAYLAND_DISPLAY is the basename and XDG_RUNTIME_DIR the directory it
+        # was mounted in; a client resolves the one against the other, so the
+        # two together name exactly the socket the device hands over.
+        self.assertEqual(
+            gen.socket_env_entries("/run/wayland-0"),
+            ["WAYLAND_DISPLAY=wayland-0", "XDG_RUNTIME_DIR=/run"])
+
+    def test_a_socket_that_names_no_variable_carries_none(self):
+        # The camera socket is named by no variable, so its device gets none at
+        # all -- not even the runtime directory.
+        self.assertEqual(
+            gen.socket_env_entries("/run/cam_server/le_camera_socket"), [])
+        self.assertEqual(self._device_env("camera",
+                                          ["/run/cam_server/le_camera_socket"]),
+                         {"camera": [], "camera:all": []})
+        for device in gen.generate_sockets_cdi(
+                "camera", ["/run/cam_server/le_camera_socket"]):
+            self.assertNotIn("env", device["containerEdits"], device["name"])
+
+    def test_each_device_carries_the_index_of_the_socket_it_mounts(self):
+        # Two sessions, two displays: the device for each names its own socket,
+        # so asking for 'display1' is what sets WAYLAND_DISPLAY=wayland-1 and
+        # neither container is told about the other session's compositor.
+        # ':all' hands over both and so names neither.
+        self.assertEqual(
+            self._device_env("display", ["/run/user/1000/wayland-0",
+                                         "/run/user/1001/wayland-0"]),
+            {"display0": ["WAYLAND_DISPLAY=wayland-0",
+                          "XDG_RUNTIME_DIR=/run"],
+             "display1": ["WAYLAND_DISPLAY=wayland-1",
+                          "XDG_RUNTIME_DIR=/run"],
+             "display:all": ["XDG_RUNTIME_DIR=/run"]})
+
+    def test_the_index_is_the_container_side_one(self):
+        # The sockets are numbered from zero on the container side, so the
+        # value names what was mounted rather than what the host called it: a
+        # compositor that started on wayland-1 is still wayland-0 inside, and
+        # that is the index its device is named with too.
+        self.assertEqual(
+            self._device_env("display", ["/run/user/1000/wayland-1"]),
+            {"display": ["WAYLAND_DISPLAY=wayland-0",
+                         "XDG_RUNTIME_DIR=/run"],
+             "display:all": ["XDG_RUNTIME_DIR=/run"]})
+
+    def test_a_suffixed_pulse_socket_is_named_by_its_own_device(self):
+        # 'native' has no number to renumber, so the second session is
+        # suffixed; the device mounting it names that suffixed path.
+        self.assertEqual(
+            self._device_env("audio", ["/run/user/1000/pulse/native",
+                                       "/run/user/1001/pulse/native"]),
+            {"audio0": ["PULSE_SERVER=unix:/run/pulse/native",
+                        "XDG_RUNTIME_DIR=/run"],
+             "audio1": ["PULSE_SERVER=unix:/run/pulse/native-1",
+                        "XDG_RUNTIME_DIR=/run"],
+             "audio:all": ["XDG_RUNTIME_DIR=/run"]})
+
+    def test_a_device_names_only_the_family_it_mounts(self):
+        # A host running both sound servers has a device for each, and neither
+        # is told about the other: no PIPEWIRE_REMOTE on the PulseAudio device.
+        self.assertEqual(
+            self._device_env("audio", ["/run/user/1000/pulse/native",
+                                       "/run/user/1000/pipewire-0"]),
+            {"audio0": ["PULSE_SERVER=unix:/run/pulse/native",
+                        "XDG_RUNTIME_DIR=/run"],
+             "audio1": ["PIPEWIRE_REMOTE=/run/pipewire/pipewire-0",
+                        "XDG_RUNTIME_DIR=/run"],
+             "audio:all": ["XDG_RUNTIME_DIR=/run"]})
+
+    def test_the_catchall_names_no_socket_it_hands_over(self):
+        # It mounts every socket, so a variable on it could only name one of
+        # them and say nothing of the rest -- and the one it named would be
+        # find_sockets() order, the lowest session rather than the one the
+        # container wants, with nothing on the device to say a choice had been
+        # made. So it mounts them and names none.
+        for cdiclass, sockets in (
+                ("display", ["/run/user/1000/wayland-0",
+                             "/run/user/1001/wayland-0",
+                             "/run/user/1002/wayland-0"]),
+                ("audio", ["/run/user/1000/pulse/native",
+                           "/run/user/1000/pipewire-0"])):
+            env = self._device_env(cdiclass, sockets)[cdiclass + ":all"]
+            for variable in ("WAYLAND_DISPLAY", "PULSE_SERVER",
+                             "PIPEWIRE_REMOTE"):
+                self.assertNotIn(variable, [e.partition("=")[0] for e in env],
+                                 cdiclass)
+
+    def test_the_catchall_still_names_the_runtime_directory(self):
+        # The one variable that is not a choice between the sockets: it is the
+        # directory all of them were mounted in, the same value whichever is
+        # used, and a client resolving a relative name set on the command line
+        # still needs it to land on the mount.
+        self.assertEqual(
+            self._device_env("display", ["/run/user/1000/wayland-0",
+                                         "/run/user/1001/wayland-0"]
+                             )["display:all"],
+            ["XDG_RUNTIME_DIR=/run"])
+        self.assertEqual(
+            gen.runtime_dir_only(["WAYLAND_DISPLAY=wayland-0",
+                                  "PIPEWIRE_REMOTE=/run/pipewire/pipewire-0",
+                                  "XDG_RUNTIME_DIR=/run"]),
+            ["XDG_RUNTIME_DIR=/run"])
+
+    def test_a_single_socket_class_still_names_it_on_its_own_device(self):
+        # The ':all' naming nothing is not a socket going unnamed: the device
+        # that hands over just that socket names it, and on a host with one
+        # server that device is the plain class name a stock image asks for.
+        env = self._device_env("display", ["/run/user/1000/wayland-0"])
+        self.assertEqual(env["display"], ["WAYLAND_DISPLAY=wayland-0",
+                                          "XDG_RUNTIME_DIR=/run"])
+        self.assertEqual(env["display:all"], ["XDG_RUNTIME_DIR=/run"])
+
+    def test_merging_keeps_the_first_value_per_variable(self):
+        # For the single device of a class that is not per-mount: a variable
+        # holds one value, so the first socket wins -- the system-wide one,
+        # else the lowest session's. XDG_RUNTIME_DIR comes last whichever
+        # socket contributed it, the directory being the same for all of them.
+        self.assertEqual(
+            gen.merge_env_entries([
+                gen.socket_env_entries("/run/wayland-0"),
+                gen.socket_env_entries("/run/wayland-1"),
+                gen.socket_env_entries("/run/pipewire/pipewire-0")]),
+            ["WAYLAND_DISPLAY=wayland-0",
+             "PIPEWIRE_REMOTE=/run/pipewire/pipewire-0",
+             "XDG_RUNTIME_DIR=/run"])
+
+    def test_the_host_environment_takes_priority(self):
+        # For a target whose servers listen somewhere this does not expect. An
+        # override is the host's answer for the whole run, so every device
+        # naming that variable carries it.
+        with mock.patch.dict(os.environ, {
+                "PULSE_SERVER": "tcp:192.0.2.1:4713",
+                "PIPEWIRE_REMOTE": "my-remote",
+                "WAYLAND_DISPLAY": "wayland-9",
+                "XDG_RUNTIME_DIR": "/custom/run"}):
+            self.assertEqual(
+                gen.socket_env_entries("/run/pulse/native"),
+                ["PULSE_SERVER=tcp:192.0.2.1:4713",
+                 "XDG_RUNTIME_DIR=/custom/run"])
+            # The override reaches the devices that name the variable, and the
+            # ':all' that names no socket is not given one by it either.
+            self.assertEqual(
+                self._device_env("display", ["/run/user/1000/wayland-0",
+                                             "/run/user/1001/wayland-0"]),
+                {"display0": ["WAYLAND_DISPLAY=wayland-9",
+                              "XDG_RUNTIME_DIR=/custom/run"],
+                 "display1": ["WAYLAND_DISPLAY=wayland-9",
+                              "XDG_RUNTIME_DIR=/custom/run"],
+                 "display:all": ["XDG_RUNTIME_DIR=/custom/run"]})
+
+    def test_only_the_socket_classes_carry_variables(self):
+        # No other class names a socket, so no device of one sets anything.
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(
+                run_generator(["-d", d], sockets=FAKE_SOCKETS.values()), 0)
+            for cdiclass in ("gpu", "v4l2", "dmaheap", "camera"):
+                spec = json.loads((Path(d) / "run" / "cdi"
+                                   / SPEC_FILES[cdiclass]).read_text())
+                for device in spec["devices"]:
+                    self.assertNotIn("env", device["containerEdits"],
+                                     "%s: %s" % (cdiclass, device["name"]))
+
+    def test_the_generated_devices_carry_the_variables(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(
+                run_generator(["-d", d], sockets=FAKE_SOCKETS.values()), 0)
+            audio = json.loads((Path(d) / "run" / "cdi"
+                                / SPEC_FILES["audio"]).read_text())
+            display = json.loads((Path(d) / "run" / "cdi"
+                                  / SPEC_FILES["display"]).read_text())
+            for spec, cdiclass, entries in (
+                    (audio, "audio", ["PULSE_SERVER=unix:/run/pulse/native",
+                                      "XDG_RUNTIME_DIR=/run"]),
+                    (display, "display", ["WAYLAND_DISPLAY=wayland-0",
+                                          "XDG_RUNTIME_DIR=/run"])):
+                # One socket on this host, so the class-named device names it;
+                # ':all' hands the same socket over but names no socket either
+                # way, keeping only the runtime directory.
+                named = {device["name"]: device["containerEdits"]["env"]
+                         for device in spec["devices"]}
+                self.assertEqual(named[cdiclass], entries)
+                self.assertEqual(named[cdiclass + ":all"],
+                                 ["XDG_RUNTIME_DIR=/run"])
+
+    def test_the_env_comes_before_the_mounts_on_a_device(self):
+        # The order the ContainerEdits struct declares the fields in, the same
+        # one build_cdi_spec() follows at the spec level.
+        for device in gen.generate_sockets_cdi("audio", ["/run/pulse/native"]):
+            self.assertEqual(list(device["containerEdits"]),
+                             ["env", "mounts"], device["name"])
