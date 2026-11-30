@@ -72,10 +72,80 @@ The tool probes the hardware and writes one CDI JSON file per device class under
 |--------|-----------|---------|-------------|
 | `-d` | `--destdir` | `/` | Root directory for all output paths |
 | `-c` | `--cdifilename` | `qualcomm.json` | CDI filename base for the `qualcomm.com` specs; the device class is inserted before the extension, e.g. `qualcomm.json` → `qualcomm-gpu.json`. A spec in another vendor namespace is named after that vendor instead, e.g. `linux-v4l2.json` |
-| `-C` | `--classes` | all | Comma-separated list of CDI classes to generate. Available: `gpu`, `v4l2`, `dmaheap`, `fastrpc-cdsp`, `fastrpc-adsp` |
+| `-C` | `--classes` | all | Comma-separated list of CDI classes to generate. Available: `gpu`, `v4l2`, `dmaheap`, `fastrpc-cdsp`, `fastrpc-adsp`, `fastrpc-gdsp` |
 | `-g` | `--gid` | from the host nodes | gid to grant via `additionalGids`, replacing the group read from each host device node; must be 1 or higher |
 | `-n` | `--dry-run` | off | Probe devices but do not write any files |
 | `-v` | `--verbose` | off | Increase verbosity; use `-vv` for debug output |
+
+### Device classes
+
+Each class becomes one CDI file and is written only when the hardware it
+describes is actually present:
+
+> **Note:** no class depends on another. A host with no DSP node at all (none
+> of the `fastrpc` nodes in the table below) gets no `fastrpc` file and still
+> gets its `gpu`, `v4l2` and `dmaheap` ones — each describes what it found and
+> nothing else.
+
+| Class | Kind | Device nodes |
+|-------|------|--------------|
+| `gpu` | `qualcomm.com/gpu` | `/dev/dri/renderD*`, `/dev/dri/card*`, `/dev/kgsl-3d*` |
+| `v4l2` | `linux.org/v4l2` | `/dev/video*` (all of them) |
+| `dmaheap` | `qualcomm.com/dmaheap` | `/dev/dma_heap/*system` |
+| `fastrpc-cdsp` | `qualcomm.com/fastrpc-cdsp` | `/dev/fastrpc-cdsp`, `/dev/fastrpc-cdsp[0-9]` |
+| `fastrpc-adsp` | `qualcomm.com/fastrpc-adsp` | `/dev/fastrpc-adsp`, `/dev/fastrpc-adsp[0-9]` |
+| `fastrpc-gdsp` | `qualcomm.com/fastrpc-gdsp` | `/dev/fastrpc-gdsp[0-9]` |
+
+Only character devices are passed through. A glob over `/dev` matches whatever
+is there, and a runtime cannot make a device node of a directory or a regular
+file.
+
+Each `fastrpc` class is the nodes of one DSP: `fastrpc-cdsp` the compute DSP,
+`fastrpc-adsp` the audio DSP and `fastrpc-gdsp` the DSP the host's `gdsprpcd`
+serves, exposed as `/dev/fastrpc-gdsp0` and `/dev/fastrpc-gdsp1` on a board
+that has it (an SA8775P). A board without one of those DSPs gets no file for
+it, as with every other class.
+
+A class takes the unindexed node the host spells for it, where there is one,
+and the indexed nodes beside it: the cdsp and adsp nodes start unindexed, with
+`/dev/fastrpc-cdsp1` alongside on a target carrying a second compute DSP, while
+the gdsp nodes are numbered from the first.
+
+#### GPU nodes
+
+The `gpu` class exposes the render node a container draws through, the DRM card
+node, and the Adreno KGSL node when the kernel provides one — some downstream
+kernels expose `/dev/kgsl-3d0` instead of routing everything through DRM. A
+board without it simply gets the render and card nodes.
+
+Each node is available under its own device name, and `gpu:all` hands over the
+whole stack at once. The render nodes are named after the nodes themselves
+(`renderD128`), while their catch-all is `render:all`, named after the node class
+rather than the `renderD` prefix the nodes are spelled with:
+
+```shell
+# docker run --device qualcomm.com/gpu=gpu:all --rm -it mycontainer
+```
+
+Note that the GPU nodes frequently span two groups — the render node belongs to
+`render` while the card node belongs to `video` — which is handled per node; see
+[Group access](#group-access).
+
+#### DMA heap names
+
+A target can expose the system heap under the plain name, the vendor-qualified
+devicetree spelling, or both:
+
+| Host node | Device name |
+|-----------|-------------|
+| `/dev/dma_heap/system` | `dmaheap-system` |
+| `/dev/dma_heap/qcom,system` | `dmaheap-system-qcom` |
+
+A node whose name is qualified with a vendor is named after that vendor, so the
+device says which heap it is. A positional name (`dmaheap-system0`) would not,
+and would move as soon as a node appears or goes away. The plain node keeps the
+bare `dmaheap-system` name whether or not the vendor one is there beside it,
+and `dmaheap-system:all` hands over every heap found.
 
 ### Group access
 
@@ -119,7 +189,7 @@ the container:
 
 | Class | Groups on the host paths | `additionalGids` |
 |-------|--------------------------|------------------|
-| `gpu` | `renderD128` 110 | `[ 110 ]` |
+| `gpu` | `renderD128` and `kgsl-3d0` 110, `card0` 44 | `[ 44, 110 ]` |
 | `v4l2` | every `/dev/video*` 44 | `[ 44 ]` |
 | `dmaheap` | `/dev/dma_heap/system` 1000 | `[ 1000 ]` |
 
@@ -191,27 +261,36 @@ INFO: Starting Qualcomm CDI generation
 INFO: Config: destdir=/, cdifilename=qualcomm.json, dry_run=False
 INFO: Groups to grant: from the host device nodes
 INFO: Found 1 nodes for pattern /dev/dri/renderD*
-INFO: Group for 'gpu' nodes: 110
+INFO: Found 1 nodes for pattern /dev/dri/card*
+INFO: Found 1 nodes for pattern /dev/kgsl-3d*
+INFO: Groups for 'gpu' nodes: 44 (1 path(s)), 110 (2 path(s))
 INFO: Generating CDI entries for 'renderD' with 1 node(s)
+INFO: Generating CDI entries for 'render' with 1 node(s)
+INFO: Generating CDI entries for 'card' with 1 node(s)
+INFO: Generating CDI entries for 'kgsl-3d' with 1 node(s)
+INFO: Generating CDI entries for 'gpu' with 3 node(s)
 INFO: Found 30 nodes for pattern /dev/video*
 INFO: Group for 'v4l2' nodes: 44
 INFO: Generating CDI entries for 'video' with 30 node(s)
 INFO: Found 1 nodes for pattern /dev/dma_heap/*system
 INFO: Group for 'dmaheap' nodes: 1000
 INFO: Generating CDI entries for 'dmaheap-system' with 1 node(s)
-INFO: Found 2 nodes for pattern /dev/fastrpc-cdsp*
+INFO: Found 1 nodes for pattern /dev/fastrpc-cdsp
+INFO: Found 0 nodes for pattern /dev/fastrpc-cdsp[0-9]
 INFO: Group for 'fastrpc-cdsp' nodes: 1000
-INFO: Generating CDI entries for 'fastrpc-cdsp' with 2 node(s)
-INFO: Found 1 nodes for pattern /dev/fastrpc-adsp*
+INFO: Generating CDI entries for 'fastrpc-cdsp' with 1 node(s)
+INFO: Found 1 nodes for pattern /dev/fastrpc-adsp
+INFO: Found 0 nodes for pattern /dev/fastrpc-adsp[0-9]
 INFO: Group for 'fastrpc-adsp' nodes: 1000
 INFO: Generating CDI entries for 'fastrpc-adsp' with 1 node(s)
+INFO: Found 0 nodes for pattern /dev/fastrpc-gdsp[0-9]
 INFO: Detected Arduino Monza from devicetree
 INFO: Found 14 nodes for pattern /usr/share/*/*/*/*/dsp/
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-gpu.json
 INFO: Wrote CDI JSON: /run/cdi/linux-v4l2.json
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-dmaheap.json
-INFO: Wrote CDI JSON: /run/cdi/qualcomm-fastrpc-cdsp.json
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-fastrpc-adsp.json
+INFO: Wrote CDI JSON: /run/cdi/qualcomm-fastrpc-cdsp.json
 INFO: Completed Qualcomm CDI generation
 (cdi) root@ventunoq:~# docker info
 [...]
@@ -226,8 +305,11 @@ Server:
   cdi: qualcomm.com/fastrpc-adsp=fastrpc-adsp:all
   cdi: qualcomm.com/fastrpc-cdsp=fastrpc-cdsp
   cdi: qualcomm.com/fastrpc-cdsp=fastrpc-cdsp:all
+  cdi: qualcomm.com/gpu=card0
+  cdi: qualcomm.com/gpu=gpu:all
+  cdi: qualcomm.com/gpu=kgsl-3d0
+  cdi: qualcomm.com/gpu=render:all
   cdi: qualcomm.com/gpu=renderD128
-  cdi: qualcomm.com/gpu=renderD:all
   cdi: linux.org/v4l2=video0
   cdi: linux.org/v4l2=video1
   cdi: linux.org/v4l2=video10
@@ -269,45 +351,48 @@ CDI device classes found:
   4. v4l2 (1 vendors: linux.org)
 (cdi) root@ventunoq:~# cdi devices
 CDI devices found:
-  0. qualcomm.com/dmaheap=dmaheap-system
-  1. qualcomm.com/dmaheap=dmaheap-system:all
-  2. qualcomm.com/fastrpc-adsp=fastrpc-adsp
-  3. qualcomm.com/fastrpc-adsp=fastrpc-adsp:all
-  4. qualcomm.com/fastrpc-cdsp=fastrpc-cdsp
-  5. qualcomm.com/fastrpc-cdsp=fastrpc-cdsp:all
-  6. qualcomm.com/gpu=renderD128
-  7. qualcomm.com/gpu=renderD:all
-  8. linux.org/v4l2=video0
-  9. linux.org/v4l2=video1
-  10. linux.org/v4l2=video10
-  11. linux.org/v4l2=video11
-  12. linux.org/v4l2=video12
-  13. linux.org/v4l2=video13
-  14. linux.org/v4l2=video14
-  15. linux.org/v4l2=video15
-  16. linux.org/v4l2=video16
-  17. linux.org/v4l2=video17
-  18. linux.org/v4l2=video18
-  19. linux.org/v4l2=video19
-  20. linux.org/v4l2=video2
-  21. linux.org/v4l2=video20
-  22. linux.org/v4l2=video21
-  23. linux.org/v4l2=video22
-  24. linux.org/v4l2=video23
-  25. linux.org/v4l2=video24
-  26. linux.org/v4l2=video25
-  27. linux.org/v4l2=video26
-  28. linux.org/v4l2=video27
-  29. linux.org/v4l2=video28
-  30. linux.org/v4l2=video29
-  31. linux.org/v4l2=video3
-  32. linux.org/v4l2=video4
-  33. linux.org/v4l2=video5
-  34. linux.org/v4l2=video6
-  35. linux.org/v4l2=video7
-  36. linux.org/v4l2=video8
-  37. linux.org/v4l2=video9
-  38. linux.org/v4l2=video:all
+  0. linux.org/v4l2=video0
+  1. linux.org/v4l2=video1
+  2. linux.org/v4l2=video10
+  3. linux.org/v4l2=video11
+  4. linux.org/v4l2=video12
+  5. linux.org/v4l2=video13
+  6. linux.org/v4l2=video14
+  7. linux.org/v4l2=video15
+  8. linux.org/v4l2=video16
+  9. linux.org/v4l2=video17
+  10. linux.org/v4l2=video18
+  11. linux.org/v4l2=video19
+  12. linux.org/v4l2=video2
+  13. linux.org/v4l2=video20
+  14. linux.org/v4l2=video21
+  15. linux.org/v4l2=video22
+  16. linux.org/v4l2=video23
+  17. linux.org/v4l2=video24
+  18. linux.org/v4l2=video25
+  19. linux.org/v4l2=video26
+  20. linux.org/v4l2=video27
+  21. linux.org/v4l2=video28
+  22. linux.org/v4l2=video29
+  23. linux.org/v4l2=video3
+  24. linux.org/v4l2=video4
+  25. linux.org/v4l2=video5
+  26. linux.org/v4l2=video6
+  27. linux.org/v4l2=video7
+  28. linux.org/v4l2=video8
+  29. linux.org/v4l2=video9
+  30. linux.org/v4l2=video:all
+  31. qualcomm.com/dmaheap=dmaheap-system
+  32. qualcomm.com/dmaheap=dmaheap-system:all
+  33. qualcomm.com/fastrpc-adsp=fastrpc-adsp
+  34. qualcomm.com/fastrpc-adsp=fastrpc-adsp:all
+  35. qualcomm.com/fastrpc-cdsp=fastrpc-cdsp
+  36. qualcomm.com/fastrpc-cdsp=fastrpc-cdsp:all
+  37. qualcomm.com/gpu=card0
+  38. qualcomm.com/gpu=gpu:all
+  39. qualcomm.com/gpu=kgsl-3d0
+  40. qualcomm.com/gpu=render:all
+  41. qualcomm.com/gpu=renderD128
 ```
 
 You can then pass one or more of the above entries to the runtime:
@@ -321,31 +406,25 @@ root@container:/# env | grep MACHINE
 MACHINE_NAME=Arduino Monza
 ```
 
-To generate only the fastrpc classes:
+To generate only the fastrpc classes. Note that a scoped run probes only the
+classes it was asked for — the GPU, video and heap nodes are not looked at:
 ```shell
 (cdi) root@ventunoq:~# qualcomm-cdi-generator.py --classes fastrpc-cdsp,fastrpc-adsp -v
 INFO: Starting Qualcomm CDI generation
 INFO: Config: destdir=/, cdifilename=qualcomm.json, dry_run=False
 INFO: Groups to grant: from the host device nodes
-INFO: Found 1 nodes for pattern /dev/dri/renderD*
-INFO: Group for 'gpu' nodes: 110
-INFO: Generating CDI entries for 'renderD' with 1 node(s)
-INFO: Found 30 nodes for pattern /dev/video*
-INFO: Group for 'v4l2' nodes: 44
-INFO: Generating CDI entries for 'video' with 30 node(s)
-INFO: Found 1 nodes for pattern /dev/dma_heap/*system
-INFO: Group for 'dmaheap' nodes: 1000
-INFO: Generating CDI entries for 'dmaheap-system' with 1 node(s)
-INFO: Found 2 nodes for pattern /dev/fastrpc-cdsp*
+INFO: Found 1 nodes for pattern /dev/fastrpc-cdsp
+INFO: Found 0 nodes for pattern /dev/fastrpc-cdsp[0-9]
 INFO: Group for 'fastrpc-cdsp' nodes: 1000
-INFO: Generating CDI entries for 'fastrpc-cdsp' with 2 node(s)
-INFO: Found 1 nodes for pattern /dev/fastrpc-adsp*
+INFO: Generating CDI entries for 'fastrpc-cdsp' with 1 node(s)
+INFO: Found 1 nodes for pattern /dev/fastrpc-adsp
+INFO: Found 0 nodes for pattern /dev/fastrpc-adsp[0-9]
 INFO: Group for 'fastrpc-adsp' nodes: 1000
 INFO: Generating CDI entries for 'fastrpc-adsp' with 1 node(s)
 INFO: Detected Arduino Monza from devicetree
 INFO: Found 14 nodes for pattern /usr/share/*/*/*/*/dsp/
-INFO: Wrote CDI JSON: /run/cdi/qualcomm-fastrpc-cdsp.json
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-fastrpc-adsp.json
+INFO: Wrote CDI JSON: /run/cdi/qualcomm-fastrpc-cdsp.json
 INFO: Completed Qualcomm CDI generation
 ```
 
@@ -431,15 +510,37 @@ every generated file carries it):
       }
     },
     {
-      "name": "renderD:all",
+      "name": "render:all",
       "containerEdits": {
         "deviceNodes": [ { "path": "/dev/dri/renderD128" } ]
+      }
+    },
+    {
+      "name": "card0",
+      "containerEdits": {
+        "deviceNodes": [ { "path": "/dev/dri/card0" } ]
+      }
+    },
+    {
+      "name": "kgsl-3d0",
+      "containerEdits": {
+        "deviceNodes": [ { "path": "/dev/kgsl-3d0" } ]
+      }
+    },
+    {
+      "name": "gpu:all",
+      "containerEdits": {
+        "deviceNodes": [
+          { "path": "/dev/dri/card0" },
+          { "path": "/dev/dri/renderD128" },
+          { "path": "/dev/kgsl-3d0" }
+        ]
       }
     }
   ],
   "containerEdits": {
     "env": [ "MACHINE_NAME=Qualcomm Technologies, Inc. Robotics RB3gen2" ],
-    "additionalGids": [ 110 ]
+    "additionalGids": [ 44, 110 ]
   }
 }
 ```

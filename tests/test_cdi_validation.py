@@ -73,12 +73,31 @@ CDI_TOOL = _find_cdi_tool()
 # main() deterministically regardless of the hardware the tests run on.
 FAKE_NODES = {
     "/dev/dri/renderD*": ["/dev/dri/renderD128"],
+    "/dev/dri/card*": ["/dev/dri/card0"],
+    "/dev/kgsl-3d*": ["/dev/kgsl-3d0"],
     "/dev/video*": ["/dev/video0", "/dev/video1"],
     "/dev/dma_heap/*system": ["/dev/dma_heap/system"],
-    "/dev/fastrpc-cdsp*": ["/dev/fastrpc-cdsp", "/dev/fastrpc-cdsp-secure"],
-    "/dev/fastrpc-adsp*": ["/dev/fastrpc-adsp"],
+    "/dev/fastrpc-cdsp": ["/dev/fastrpc-cdsp"],
+    "/dev/fastrpc-cdsp[0-9]": [],
+    "/dev/fastrpc-adsp": ["/dev/fastrpc-adsp"],
+    "/dev/fastrpc-adsp[0-9]": [],
+    "/dev/fastrpc-gdsp[0-9]": ["/dev/fastrpc-gdsp0", "/dev/fastrpc-gdsp1"],
     "/usr/share/*/*/*/*/dsp/": [],
 }
+
+# The probes of one DSP class, so a test can present a host carrying that class
+# and no other. Keyed by class because a class is globbed for the unindexed
+# node the host spells for it as well as the indexed ones beside it.
+FASTRPC_PROBES = {
+    "fastrpc-cdsp": ("/dev/fastrpc-cdsp", "/dev/fastrpc-cdsp[0-9]"),
+    "fastrpc-adsp": ("/dev/fastrpc-adsp", "/dev/fastrpc-adsp[0-9]"),
+    "fastrpc-gdsp": ("/dev/fastrpc-gdsp[0-9]",),
+}
+
+# Every DSP probe reporting nothing, i.e. a board with no DSP node at all.
+NO_FASTRPC_NODES = {probe: []
+                    for probes in FASTRPC_PROBES.values()
+                    for probe in probes}
 
 
 # The file each class's spec is written to. A spec is named after the vendor
@@ -95,6 +114,7 @@ SPEC_FILES = {
     "dmaheap":      "qualcomm-dmaheap.json",
     "fastrpc-cdsp": "qualcomm-fastrpc-cdsp.json",
     "fastrpc-adsp": "qualcomm-fastrpc-adsp.json",
+    "fastrpc-gdsp": "qualcomm-fastrpc-gdsp.json",
 }
 
 # Every CDI file a fully-populated synthetic host writes, which is one per
@@ -316,7 +336,7 @@ class StructuralTests(unittest.TestCase):
         # holds for every class alike -- none of them has a group of its own
         # compiled in here or looked up by name.
         with mock.patch.object(gen.os, "stat", fake_stat({})):
-            for cdiclass in gen.known_classes:
+            for cdiclass in gen.KNOWN_CLASSES:
                 gidmap = gen.node_gid_map(cdiclass, ["/dev/video0"])
                 self.assertEqual(gidmap, {}, cdiclass)
                 self.assertEqual(
@@ -483,18 +503,158 @@ class StructuralTests(unittest.TestCase):
         self.assertIn("dmaheap-system", names)
         self.assertIn("dmaheap-system:all", names)
 
-    def test_secure_sibling_folded_into_parent(self):
-        # /dev/fastrpc-cdsp-secure must ride along with its non-secure parent
-        # rather than producing an independent top-level entry.
-        nodes = ["/dev/fastrpc-cdsp", "/dev/fastrpc-cdsp-secure"]
+    def test_each_dsp_class_takes_the_nodes_its_probes_name(self):
+        # A class is globbed for the unindexed node the host spells for it and
+        # for the indexed nodes beside it, so what reaches a spec is exactly
+        # what those probes return and no path alongside them.
+        for cdiclass, probes in FASTRPC_PROBES.items():
+            self.assertTrue(probes, cdiclass)
+            for probe in probes:
+                self.assertIn(probe, FAKE_NODES, cdiclass)
+                for node in FAKE_NODES[probe]:
+                    self.assertTrue(node.startswith(probe.rstrip("[0-9]")),
+                                    node)
+
+    def test_a_multi_dsp_target_names_each_of_its_nodes(self):
+        # A board carrying a second cdsp names it by the index it spells, and
+        # the unindexed node beside it by its position among them.
+        nodes = ["/dev/fastrpc-cdsp", "/dev/fastrpc-cdsp1"]
         devices = gen.generate_devicenodes_cdi("fastrpc-cdsp", nodes)
-        named = {d["name"]: d for d in devices}
-        # No entry should be named after the -secure node directly.
-        self.assertNotIn("fastrpc-cdsp-secure", named)
-        parent = named["fastrpc-cdsp"]
-        paths = [n["path"] for n in parent["containerEdits"]["deviceNodes"]]
-        self.assertIn("/dev/fastrpc-cdsp", paths)
-        self.assertIn("/dev/fastrpc-cdsp-secure", paths)
+        named = {d["name"]: [n["path"]
+                             for n in d["containerEdits"]["deviceNodes"]]
+                 for d in devices}
+        self.assertEqual(named["fastrpc-cdsp1"], ["/dev/fastrpc-cdsp1"])
+        self.assertEqual(named["fastrpc-cdsp0"], ["/dev/fastrpc-cdsp"])
+        self.assertEqual(sorted(named["fastrpc-cdsp:all"]), sorted(nodes))
+
+    def test_the_gdsp_nodes_keep_the_index_the_host_spells(self):
+        # The gdsp nodes are numbered on the host where the cdsp ones start
+        # unindexed (/dev/fastrpc-gdsp0 next to /dev/fastrpc-gdsp1, as
+        # gdsprpcd and gdsp1rpcd serve them), so the device names come from
+        # those indexes.
+        nodes = ["/dev/fastrpc-gdsp0", "/dev/fastrpc-gdsp1"]
+        devices = gen.generate_devicenodes_cdi("fastrpc-gdsp", nodes)
+        named = {d["name"]: [n["path"]
+                             for n in d["containerEdits"]["deviceNodes"]]
+                 for d in devices}
+        self.assertEqual(named["fastrpc-gdsp0"], ["/dev/fastrpc-gdsp0"])
+        self.assertEqual(named["fastrpc-gdsp1"], ["/dev/fastrpc-gdsp1"])
+        self.assertEqual(sorted(named["fastrpc-gdsp:all"]), sorted(nodes))
+
+    def test_every_node_of_a_class_is_in_the_spec(self):
+        # What discovery found is what the spec carries: each node under its
+        # own name and all of them in the catch-all, with nothing added and
+        # nothing lost between the two.
+        for nodes in (["/dev/fastrpc-adsp"],
+                      ["/dev/fastrpc-adsp1"],
+                      ["/dev/fastrpc-adsp", "/dev/fastrpc-adsp1"]):
+            devices = gen.generate_devicenodes_cdi("fastrpc-adsp", nodes)
+            emitted = {n["path"] for d in devices
+                       for n in d["containerEdits"]["deviceNodes"]}
+            self.assertEqual(emitted, set(nodes), nodes)
+
+    def test_pernode_and_catchall_are_separable(self):
+        # A class assembled from several globs calls this once per glob with
+        # catchall=False, then once with pernode=False for the single ':all'
+        # spanning the lot, so the catch-all is defined exactly once.
+        nodes = ["/dev/dri/renderD128"]
+        self.assertEqual(
+            [d["name"] for d in
+             gen.generate_devicenodes_cdi("renderD", nodes, catchall=False)],
+            ["renderD128"])
+        self.assertEqual(
+            [d["name"] for d in
+             gen.generate_devicenodes_cdi("render", nodes, pernode=False)],
+            ["render:all"])
+
+    def test_the_gpu_class_covers_the_whole_stack(self):
+        # A container drawing on the GPU needs the render node, and one that
+        # drives the display or talks to the Adreno kernel driver needs the
+        # card and kgsl nodes beside it. Each is named on its own and gpu:all
+        # hands over all three at once; render:all stays what it was.
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(run_generator(["-d", d, "-C", "gpu"]), 0)
+            spec = self._spec(d, SPEC_FILES["gpu"])
+            named = {dev["name"]: [n["path"] for n in
+                                   dev["containerEdits"]["deviceNodes"]]
+                     for dev in spec["devices"]}
+            self.assertEqual(named["renderD128"], ["/dev/dri/renderD128"])
+            self.assertEqual(named["card0"], ["/dev/dri/card0"])
+            self.assertEqual(named["kgsl-3d0"], ["/dev/kgsl-3d0"])
+            self.assertEqual(named["render:all"], ["/dev/dri/renderD128"])
+            self.assertEqual(sorted(named["gpu:all"]),
+                             ["/dev/dri/card0", "/dev/dri/renderD128",
+                              "/dev/kgsl-3d0"])
+
+    def test_a_board_without_a_kgsl_node_still_gets_its_gpu(self):
+        # The class is whatever of the stack the board carries; a missing node
+        # drops out of gpu:all rather than taking the class with it.
+        nodes = dict(FAKE_NODES, **{"/dev/kgsl-3d*": []})
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(
+                run_generator(["-d", d, "-C", "gpu"], fake_nodes=nodes), 0)
+            spec = self._spec(d, SPEC_FILES["gpu"])
+            named = {dev["name"] for dev in spec["devices"]}
+            self.assertEqual(named, {"renderD128", "card0", "render:all",
+                                     "gpu:all"})
+
+    def test_a_vendor_qualified_node_is_named_after_its_vendor(self):
+        # /dev/dma_heap/qcom,system is the vendor's spelling of the plain
+        # 'system' heap. Naming it after the vendor says which heap it is,
+        # where a position in the glob ('dmaheap-system0') does not and moves
+        # as soon as a node appears or goes away.
+        devices = gen.generate_devicenodes_cdi(
+            "dmaheap-system",
+            ["/dev/dma_heap/system", "/dev/dma_heap/qcom,system"])
+        self.assertEqual(
+            [(d["name"], [n["path"] for n in d["containerEdits"]["deviceNodes"]])
+             for d in devices],
+            [("dmaheap-system-qcom", ["/dev/dma_heap/qcom,system"]),
+             ("dmaheap-system", ["/dev/dma_heap/system"]),
+             ("dmaheap-system:all", ["/dev/dma_heap/qcom,system",
+                                     "/dev/dma_heap/system"])])
+
+    def test_a_vendor_node_alone_is_still_named_after_the_vendor(self):
+        # A board with only the vendor spelling gets the vendor name, not the
+        # bare nickname: which heap it is stays visible either way.
+        names = [d["name"] for d in gen.generate_devicenodes_cdi(
+            "dmaheap-system", ["/dev/dma_heap/qcom,system"])]
+        self.assertEqual(names, ["dmaheap-system-qcom", "dmaheap-system:all"])
+
+    def test_two_vendor_nodes_get_distinct_names(self):
+        names = [d["name"] for d in gen.generate_devicenodes_cdi(
+            "dmaheap-system",
+            ["/dev/dma_heap/qcom,system", "/dev/dma_heap/acme,system"])]
+        self.assertEqual(names, ["dmaheap-system-acme", "dmaheap-system-qcom",
+                                 "dmaheap-system:all"])
+
+    def test_a_vendor_node_keeps_the_index_in_its_name(self):
+        # A vendor spelling that also carries an index keeps both, so two of
+        # them cannot collapse onto one name.
+        names = [d["name"] for d in gen.generate_devicenodes_cdi(
+            "dmaheap-system",
+            ["/dev/dma_heap/qcom,system0", "/dev/dma_heap/qcom,system1"])]
+        self.assertEqual(names, ["dmaheap-system-qcom0", "dmaheap-system-qcom1",
+                                 "dmaheap-system:all"])
+
+    def test_a_comma_is_only_a_vendor_when_something_precedes_it(self):
+        # ',system' names no vendor; such a node falls back to the index rules
+        # rather than producing a trailing '-'.
+        names = [d["name"] for d in gen.generate_devicenodes_cdi(
+            "dmaheap-system", ["/dev/dma_heap/,system"])]
+        self.assertEqual(names, ["dmaheap-system", "dmaheap-system:all"])
+
+    def test_only_character_devices_are_passed_through(self):
+        # A glob over /dev matches whatever is there; a class is only ever
+        # handed character devices, since a runtime cannot make a node of a
+        # directory or a regular file.
+        with tempfile.TemporaryDirectory() as d:
+            node_dir = Path(d) / "dri"
+            node_dir.mkdir()
+            (node_dir / "card0").mkdir()
+            (node_dir / "card1").write_text("not a node")
+            self.assertEqual(
+                gen.find_devicenodes(str(node_dir / "card*")), [])
 
     def test_written_specs_are_formatted(self):
         # The specs are read and diffed by hand on target, so they are written
@@ -593,6 +753,44 @@ class StructuralTests(unittest.TestCase):
                              [SPEC_FILES["gpu"]])
             self.assertEqual(stale.read_text(), before)
 
+    def test_a_host_without_a_dsp_still_gets_its_other_classes(self):
+        # No class depends on another. A board with no fastrpc node is still a
+        # target for everything that has nothing to do with the DSP, so only
+        # the fastrpc specs are left out, for want of a device node.
+        nodsp = dict(FAKE_NODES, **NO_FASTRPC_NODES)
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(run_generator(["-d", d], fake_nodes=nodsp), 0)
+            written = sorted(p.name for p in
+                             (Path(d) / "run" / "cdi").glob("*.json"))
+            self.assertEqual(written, [name for name in written
+                                       if "fastrpc" not in name])
+            self.assertIn(SPEC_FILES["gpu"], written)
+            self.assertIn(SPEC_FILES["v4l2"], written)
+            self.assertIn(SPEC_FILES["dmaheap"], written)
+
+    def test_a_host_with_one_dsp_still_gets_every_class(self):
+        # The gate is "no DSP at all": a board with the compute DSP alone, or
+        # the audio one alone, is still a target and gets the full set.
+        for present, probes in FASTRPC_PROBES.items():
+            onedsp = dict(FAKE_NODES, **NO_FASTRPC_NODES)
+            for probe in probes:
+                onedsp[probe] = FAKE_NODES[probe]
+            with tempfile.TemporaryDirectory() as d:
+                self.assertEqual(
+                    run_generator(["-d", d], fake_nodes=onedsp), 0)
+                written = sorted(p.name for p in
+                                 (Path(d) / "run" / "cdi").glob("*.json"))
+                self.assertIn(SPEC_FILES["gpu"], written, present)
+                self.assertIn(SPEC_FILES[present], written, present)
+
+    def test_classes_scopes_the_files_written(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(
+                run_generator(["-d", d, "--classes", "fastrpc-cdsp"]), 0)
+            written = sorted(p.name for p in
+                             (Path(d) / "run" / "cdi").glob("*.json"))
+            self.assertEqual(written, [SPEC_FILES["fastrpc-cdsp"]])
+
     def test_a_dry_run_writes_nothing(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(run_generator(["-d", d, "-n"]), 0)
@@ -652,16 +850,19 @@ class StructuralTests(unittest.TestCase):
         # it, nothing here being compiled in.
         with tempfile.TemporaryDirectory() as d:
             nodegids = {"/dev/video0": 44, "/dev/video1": 44,
-                        "/dev/dri/renderD128": 993,
+                        "/dev/dri/renderD128": 993, "/dev/dri/card0": 993,
+                        "/dev/kgsl-3d0": 993,
                         "/dev/dma_heap/system": 992,
                         "/dev/fastrpc-cdsp": 999,
-                        "/dev/fastrpc-cdsp-secure": 999,
-                        "/dev/fastrpc-adsp": 999}
+                        "/dev/fastrpc-adsp": 999,
+                        "/dev/fastrpc-gdsp0": 999,
+                        "/dev/fastrpc-gdsp1": 999}
             self.assertEqual(run_generator(["-d", d], node_gids=nodegids), 0)
             for cdiclass, granted in (("v4l2", [44]), ("gpu", [993]),
                                       ("dmaheap", [992]),
                                       ("fastrpc-cdsp", [999]),
-                                      ("fastrpc-adsp", [999])):
+                                      ("fastrpc-adsp", [999]),
+                                      ("fastrpc-gdsp", [999])):
                 filename = SPEC_FILES[cdiclass]
                 spec = self._spec(d, filename)
                 self.assertEqual(spec["containerEdits"]["additionalGids"],

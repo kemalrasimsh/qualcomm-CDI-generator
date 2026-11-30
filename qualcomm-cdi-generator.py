@@ -18,13 +18,21 @@ from __future__ import annotations
 import glob
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
+import stat
 import sys
 import logging
 import argparse
 
-known_classes = ['gpu', 'v4l2', 'dmaheap', 'fastrpc-cdsp', 'fastrpc-adsp']
+KNOWN_CLASSES = (
+    'gpu',
+    'v4l2',
+    'dmaheap',
+    'fastrpc-cdsp',
+    'fastrpc-adsp',
+    'fastrpc-gdsp',
+)
 
 # CDI specification version emitted in every generated spec file. See the CNCF
 # Container Device Interface project for the format definition:
@@ -220,56 +228,88 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Generate Qualcomm CDI files")
     parser.add_argument("-d", "--destdir", default="/", help="Destination root directory (default: %(default)s)")
     parser.add_argument("-c", "--cdifilename", default="qualcomm.json", help="CDI JSON filename base; the device class is inserted before the extension, e.g. qualcomm.json -> qualcomm-gpu.json (default: %(default)s)")
-    parser.add_argument("-C", "--classes", default=None, help="Comma-separated list of CDI classes to generate (default: all). Available: %s" % ", ".join(known_classes))
+    parser.add_argument("-C", "--classes", default=None, help="Comma-separated list of CDI classes to generate (default: all). Available: %s" % ", ".join(KNOWN_CLASSES))
     parser.add_argument("-g", "--gid", type=gid_argument, default=None, metavar="GID", help="gid to grant via additionalGids, replacing the group read from each host device node; must be 1 or higher")
     parser.add_argument("-n", "--dry-run", action="store_true", help="Parse and probe devices but do not write any files")
     parser.add_argument("-v", "--verbose", action="count", default=0, help="Increase verbosity (-v, -vv)")
     return parser.parse_args()
 
+def is_character_device(path: str) -> bool:
+    """Return whether path refers to a character device."""
+
+    try:
+        mode = os.stat(path, follow_symlinks=True).st_mode
+    except OSError as err:
+        logging.debug("Cannot stat %s: %s", path, err)
+        return False
+
+    return stat.S_ISCHR(mode)
+
 def find_devicenodes(deviceglob: str) -> list[str]:
     logging.debug("Globbing device nodes: %s", deviceglob)
-    files = glob.glob(deviceglob)
+    # A glob over /dev matches whatever is there, and a class is only ever
+    # handed character devices: /dev/dri/card* has a directory beside it on a
+    # host with DRM leases, and a container given one would be handed a path
+    # the runtime cannot make a node of.
+    files = [
+        path for path in glob.glob(deviceglob)
+        if is_character_device(path)
+    ]
+
     logging.info("Found %d nodes for pattern %s", len(files), deviceglob)
     logging.debug("Nodes for %s: %s", deviceglob, files)
+
     return files
 
-def generate_devicenodes_cdi(nickname: str, filesglob: list[str]) -> list[dict]:
+def generate_devicenodes_cdi(nickname: str, filesglob: list[str],
+                             pernode: bool = True,
+                             catchall: bool = True) -> list[dict]:
+    """Build the CDI device entries for a list of device nodes.
+
+    nickname:    base name for the emitted devices, suffixed with the node index
+                 or, for a vendor-qualified node name, with the vendor
+    filesglob:   the device nodes to expose
+    pernode:     emit one device per node (renderD128, video0, ...)
+    catchall:    emit the '<nickname>:all' device covering every node at once
+
+    A class assembled from several globs calls this once per glob, with
+    catchall=False on all but one so the ':all' device is not defined twice, and
+    a final pernode=False call to emit a single catch-all spanning the lot.
+    """
     if filesglob:
-        logging.info("Generating CDI entries for '%s' with %d node(s)", nickname, len(filesglob) if filesglob else 0)
-        filesglob_set = set(filesglob)
+        logging.info("Generating CDI entries for '%s' with %d node(s)", nickname, len(filesglob))
+        def node_vendor(node: str) -> str | None:
+            # The vendor a devicetree-style node name is qualified with:
+            # /dev/dma_heap/qcom,system is the vendor's spelling of the plain
+            # 'system' heap, and the part before the comma is what tells the
+            # two apart. Returning it names the device after the vendor
+            # ('dmaheap-system-qcom') instead of by a position in the glob,
+            # which says nothing about which heap it is and moves when a node
+            # appears or goes away.
+            vendor, comma, _ = PurePosixPath(node).name.partition(',')
+            return vendor if comma and vendor else None
 
-        # -secure nodes whose non-secure parent is also present are handled as siblings of
-        # that parent entry, not as independent top-level entries
-        def is_sibling(node: str) -> bool:
-            return node.endswith('-secure') and node[:-len('-secure')] in filesglob_set
-
-        def node_paths(node: str) -> list[dict]:
-            # deviceNodes entries for one node: the node itself, plus its -secure
-            # sibling when this is a cdsp/adsp node and that sibling is present.
-            paths = [{"path": node}]
-            if node.endswith(('cdsp', 'adsp')):
-                securepath = node + "-secure"
-                if securepath in filesglob_set:
-                    logging.debug("DSP node detected, adding -secure variant for %s", node)
-                    paths.append({"path": securepath})
-            return paths
-
-        # Count only nodes that will produce their own CDI entry
-        effective_count = sum(1 for n in filesglob if not is_sibling(n))
+        # Count only nodes that will be named from their index, i.e. those with
+        # no vendor to be named after
+        effective_count = sum(1 for n in filesglob if node_vendor(n) is None)
 
         devicenodelist = []
         devicenodeindex = 0
-        for devicenode in sorted(filesglob):
-            if is_sibling(devicenode):
-                continue
-            device_pathlist = { "deviceNodes": node_paths(devicenode) }
+        for devicenode in sorted(filesglob) if pernode else []:
+            device_pathlist = { "deviceNodes": [{"path": devicenode}] }
             cdi_index = get_devicenode_index(devicenode)
+            vendor = node_vendor(devicenode)
             # If there's only one match *and* it doesn't have its own index, don't add the '0' index
-            if effective_count == 1 and cdi_index is None:
+            if effective_count == 1 and cdi_index is None and vendor is None:
                 # Empty string means str(cdi_index) appends nothing, giving just 'nickname'
                 cdi_index = ""
+            # Name a vendor-qualified node after its vendor, keeping any index
+            # the name carries so two of them cannot collide
+            if vendor is not None:
+                suffix = "-" + vendor + ("" if cdi_index is None else str(cdi_index))
+                device_entry = { "name": nickname+suffix, "containerEdits": device_pathlist }
             # Reuse the devicenode index if present, otherwise generate our own
-            if cdi_index is not None:
+            elif cdi_index is not None:
                 # cdi_index is either an int parsed from the node name or "" (single unnamed node)
                 device_entry = { "name": nickname+str(cdi_index), "containerEdits": device_pathlist }
             else:
@@ -281,16 +321,13 @@ def generate_devicenodes_cdi(nickname: str, filesglob: list[str]) -> list[dict]:
 
         # Build a catch-all entry that exposes every node in this class at once;
         # useful when a container needs the full set without listing them individually
-        device_paths = []
-        for devicenode in sorted(filesglob):
-            if is_sibling(devicenode):
-                continue
-            # Reuse the per-device logic so cdsp-secure/adsp-secure is also in :all
-            device_paths.extend(node_paths(devicenode))
-        device_pathlist = { "deviceNodes":  device_paths  }
-        device_entrys = { "name": nickname+":all", "containerEdits": device_pathlist }
-        logging.debug("CDI catch-all entry: %s", device_entrys)
-        devicenodelist.append(device_entrys)
+        if catchall:
+            device_paths = [{"path": devicenode}
+                            for devicenode in sorted(filesglob)]
+            device_pathlist = { "deviceNodes":  device_paths  }
+            device_entries = { "name": nickname+":all", "containerEdits": device_pathlist }
+            logging.debug("CDI catch-all entry: %s", device_entries)
+            devicenodelist.append(device_entries)
     else:
         devicenodelist = []
         logging.debug("No nodes found for '%s'; no CDI entries generated", nickname)
@@ -430,14 +467,14 @@ def main() -> int:
 
     if args.classes is not None:
         requested = [c.strip() for c in args.classes.split(',')]
-        unknown = [c for c in requested if c not in known_classes]
+        unknown = [c for c in requested if c not in KNOWN_CLASSES]
         if unknown:
             print("Error: unknown class(es): %s" % ", ".join(unknown), file=sys.stderr)
-            print("Available classes: %s" % ", ".join(known_classes), file=sys.stderr)
+            print("Available classes: %s" % ", ".join(KNOWN_CLASSES), file=sys.stderr)
             return 1
         enabled_classes = requested
     else:
-        enabled_classes = known_classes
+        enabled_classes = list(KNOWN_CLASSES)
 
     # Use CLI-configured values
     destdir = args.destdir
@@ -452,30 +489,67 @@ def main() -> int:
         classgids.setdefault(cdiclass, set()).update(gidmap.values())
         return gidmap
 
-    # Find rendernodes and create entries for them
-    rendernodes = find_devicenodes('/dev/dri/renderD*')
-    resolve_gids('gpu', rendernodes)
-    render_cdi = generate_devicenodes_cdi('renderD', rendernodes)
+    # Default empty results for all classes.
+    gpu_cdi = []
+    video_cdi = []
+    dmaheap_cdi = []
+    cdsps_cdi = []
+    adsps_cdi = []
+    gdsps_cdi = []
 
-    # Find all videonoodes and generate entries
+    # GPU
+    # Device nodes: render, card, kgsl-3d
+    if 'gpu' in enabled_classes:
+        rendernodes = find_devicenodes('/dev/dri/renderD*')
+        cardnodes = find_devicenodes('/dev/dri/card*')
+        kgslnodes = find_devicenodes('/dev/kgsl-3d*')
+        gpunodes = rendernodes + cardnodes + kgslnodes
+        resolve_gids('gpu', gpunodes)
+        render_cdi = generate_devicenodes_cdi('renderD', rendernodes,
+                                              catchall=False)
+        render_all_cdi = generate_devicenodes_cdi('render', rendernodes,
+                                                  pernode=False)
+        card_cdi = generate_devicenodes_cdi('card', cardnodes, catchall=False)
+        kgsl_cdi = generate_devicenodes_cdi('kgsl-3d', kgslnodes,
+                                            catchall=False)
+        gpu_all_cdi = generate_devicenodes_cdi('gpu', gpunodes, pernode=False)
+        gpu_cdi = (render_cdi + render_all_cdi + card_cdi + kgsl_cdi
+                   + gpu_all_cdi)
+
+    # V4L2
+    # Device nodes: video*
     # TODO: add input/output filters to make selecting between encoders, decoders and cameras easier
-    videonodes = find_devicenodes('/dev/video*')
-    resolve_gids('v4l2', videonodes)
-    video_cdi = generate_devicenodes_cdi('video', videonodes)
+    if 'v4l2' in enabled_classes:
+        videonodes = find_devicenodes('/dev/video*')
+        resolve_gids('v4l2', videonodes)
+        video_cdi = generate_devicenodes_cdi('video', videonodes)
 
-    # Check for DMA heap
-    dmaheaps = find_devicenodes('/dev/dma_heap/*system')
-    resolve_gids('dmaheap', dmaheaps)
-    dmaheap_cdi = generate_devicenodes_cdi('dmaheap-system', dmaheaps)
+    # DMA heap
+    # Device nodes: /dev/dma_heap/*system
+    if 'dmaheap' in enabled_classes:
+        dmaheaps = find_devicenodes('/dev/dma_heap/*system')
+        resolve_gids('dmaheap', dmaheaps)
+        dmaheap_cdi = generate_devicenodes_cdi('dmaheap-system', dmaheaps)
 
-    # Check for DSP nodes
-    cdsps = find_devicenodes('/dev/fastrpc-cdsp*')
-    resolve_gids('fastrpc-cdsp', cdsps)
-    cdsps_cdi = generate_devicenodes_cdi('fastrpc-cdsp', cdsps)
+    # FastRPC / DSP
+    # Device nodes: the unindexed node each class spells, where there is one,
+    # and the indexed nodes beside it
+    if 'fastrpc-cdsp' in enabled_classes:
+        cdsps = (find_devicenodes('/dev/fastrpc-cdsp')
+                 + find_devicenodes('/dev/fastrpc-cdsp[0-9]'))
+        resolve_gids('fastrpc-cdsp', cdsps)
+        cdsps_cdi = generate_devicenodes_cdi('fastrpc-cdsp', cdsps)
 
-    adsps = find_devicenodes('/dev/fastrpc-adsp*')
-    resolve_gids('fastrpc-adsp', adsps)
-    adsps_cdi = generate_devicenodes_cdi('fastrpc-adsp', adsps)
+    if 'fastrpc-adsp' in enabled_classes:
+        adsps = (find_devicenodes('/dev/fastrpc-adsp')
+                 + find_devicenodes('/dev/fastrpc-adsp[0-9]'))
+        resolve_gids('fastrpc-adsp', adsps)
+        adsps_cdi = generate_devicenodes_cdi('fastrpc-adsp', adsps)
+
+    if 'fastrpc-gdsp' in enabled_classes:
+        gdsps = find_devicenodes('/dev/fastrpc-gdsp[0-9]')
+        resolve_gids('fastrpc-gdsp', gdsps)
+        gdsps_cdi = generate_devicenodes_cdi('fastrpc-gdsp', gdsps)
 
     # Bind mounts into container
     # The primary use case is passing tightly coupled files into the
@@ -515,11 +589,12 @@ def main() -> int:
 
     # Write one CDI json per device class
     cdi_sections = [
-        ('gpu',          render_cdi),
+        ('gpu',          gpu_cdi),
         ('v4l2',         video_cdi),
         ('dmaheap',      dmaheap_cdi),
-        ('fastrpc-cdsp', cdsps_cdi),
         ('fastrpc-adsp', adsps_cdi),
+        ('fastrpc-cdsp', cdsps_cdi),
+        ('fastrpc-gdsp', gdsps_cdi),
     ]
     # Only the classes this run was asked for. A default run enables every
     # known class, so every section is kept and a class whose devices have
