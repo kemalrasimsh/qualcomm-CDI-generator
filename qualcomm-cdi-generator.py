@@ -315,6 +315,16 @@ SOCKET_ENV_VARS = (
 SOCKET_RUNTIME_DIR_VAR = 'XDG_RUNTIME_DIR'
 SOCKET_RUNTIME_DIR = '/run'
 
+# Directory the DSP firmware files appear under inside the container.
+#
+# The FastRPC stack resolves the Hexagon shell and its C++ runtime by fixed
+# path, so the files are mounted here whatever board-specific directory the
+# host kept them in, each under its own per-DSP sub-path (see
+# DSP_FIRMWARE_FILES). This is also where the host's own rpcd services put
+# their symlinks, so the path a container resolves is the one the host stack
+# uses.
+DSP_FIRMWARE_CONTAINER_DIR = '/usr/lib/dsp'
+
 # Host directory holding one firmware tree per Hexagon architecture, and the
 # sub-directory of a tree the per-DSP directories sit in.
 #
@@ -363,6 +373,64 @@ DSP_LIBRARY_PATH_KEY = 'DSP_LIBRARY_PATH'
 # question.
 DSP_SYMLINK_DIR = '/usr/lib/dsp'
 DSP_SYMLINK_GLOB = '/usr/lib/dsp/*/*'
+
+# Mount options for the DSP firmware files below, which are the only DSP
+# firmware a spec carries: the directories holding them on the host are not
+# mounted at all, so a container is given the files its FastRPC client opens
+# and no more.
+#
+# The Hexagon shell is read-write, as the hand-maintained specs these replace
+# mount it. The C++ runtime beside it is read-only: it is a shared library the
+# container loads, nothing in there has a reason to write to it, and the copy
+# behind the mount is the host's own.
+DSP_SHELL_MOUNT_OPTIONS = ("nosuid", "rw", "bind")
+DSP_LIBRARY_MOUNT_OPTIONS = ("nosuid", "ro", "bind")
+
+# DSP firmware files mounted individually into DSP_FIRMWARE_CONTAINER_DIR, as
+# globs relative to a host DSP firmware directory, per device class. Their
+# sub-path is preserved, so cdsp/fastrpc_shell_unsigned_3 lands on
+# /usr/lib/dsp/cdsp/fastrpc_shell_unsigned_3 and a differently
+# versioned shell alongside it keeps its own name.
+#
+# These are the files the FastRPC client itself opens: the Hexagon shell it
+# hands to the DSP loader, and the C++ runtime that shell links against. A file
+# with no match is skipped, so a target carrying only the unsigned shell gets
+# only that.
+#
+# The globs are keyed by class because the firmware is per DSP: the shell the
+# client hands to the compute DSP lives under cdsp*/, the one it hands to the
+# audio DSP under adsp*/ and the one the gdsprpcd service serves under gdsp*/,
+# so a class is given its own DSP's firmware and not another's -- which it
+# cannot load anyway. The keys are also what says which classes have DSP
+# firmware at all, so a class added here is resolved and mounted by main()
+# without a second list to keep in step.
+#
+# The '*' after the DSP name is a wildcard because a multi-DSP target has one
+# firmware sub-directory per DSP, each with its own shell: an SA8775P carries
+# cdsp/fastrpc_shell_3 next to cdsp1/fastrpc_shell_4, matching its
+# /dev/fastrpc-cdsp and /dev/fastrpc-cdsp1 nodes, and gdsp0/ beside gdsp1/ for
+# its /dev/fastrpc-gdsp0 and /dev/fastrpc-gdsp1. Each is mounted under its own
+# sub-path, since the client picks the directory from the DSP it opened.
+#
+# Every glob carries the options its own files are mounted with, so which file
+# is read-write and which read-only is said where the file is named.
+DSP_FIRMWARE_FILES = {
+    'fastrpc-adsp': (
+        ('adsp*/fastrpc_shell_*', DSP_SHELL_MOUNT_OPTIONS),
+        ('adsp*/libc++.so.1', DSP_LIBRARY_MOUNT_OPTIONS),
+        ('adsp*/libc++abi.so.1', DSP_LIBRARY_MOUNT_OPTIONS),
+    ),
+    'fastrpc-cdsp': (
+        ('cdsp*/fastrpc_shell_*', DSP_SHELL_MOUNT_OPTIONS),
+        ('cdsp*/libc++.so.1', DSP_LIBRARY_MOUNT_OPTIONS),
+        ('cdsp*/libc++abi.so.1', DSP_LIBRARY_MOUNT_OPTIONS),
+    ),
+    'fastrpc-gdsp': (
+        ('gdsp*/fastrpc_shell_*', DSP_SHELL_MOUNT_OPTIONS),
+        ('gdsp*/libc++.so.1', DSP_LIBRARY_MOUNT_OPTIONS),
+        ('gdsp*/libc++abi.so.1', DSP_LIBRARY_MOUNT_OPTIONS),
+    ),
+}
 
 # The attribute_id naming the Hexagon architecture the DSP runs, and the
 # payload FASTRPC_IOCTL_GET_DSP_INFO carries it in:
@@ -949,6 +1017,95 @@ def dsp_firmware_board_dirs(boardconf: tuple[str, str] | None,
                         "firmware", DSP_SYMLINK_DIR, machinename)
     return boarddirs
 
+def find_dsp_firmware_files(cdiclass: str,
+                            dspdir: str) -> list[tuple[str, list[str]]]:
+    """Return one class's firmware files inside one host firmware directory.
+
+    The DSP_FIRMWARE_FILES globs of cdiclass are resolved against dspdir, so
+    the result is the firmware of that class's own DSP and nothing else. An
+    empty list means this directory holds no firmware for the class: another
+    board's directory, or this board's for a DSP it does not have.
+
+    Each file is returned with the mount options of the glob that matched it,
+    which is what mounts the Hexagon shell read-write and the C++ runtime
+    read-only without a second table keyed off file names (see
+    DSP_FIRMWARE_FILES).
+
+    This answers both questions asked about a candidate directory -- whether it
+    is the one to resolve the class from, and which per-DSP sub-directories to
+    mount out of it -- from the files themselves rather than from a second
+    table of directory names to keep in step.
+    """
+    found = []
+    for fileglob, options in DSP_FIRMWARE_FILES.get(cdiclass, []):
+        pattern = str(PurePosixPath(dspdir, fileglob))
+        logging.debug("Globbing DSP files: %s", pattern)
+        found += [(hostpath, options) for hostpath in sorted(glob.glob(pattern))]
+    return found
+
+def generate_dsp_files_cdi(cdiclass: str, dspdirs: list[str]) -> list[dict]:
+    """Build the mounts for the DSP files the container resolves by fixed path.
+
+    dspdirs are the firmware directories this board answered with (see
+    get_firmware_search_dirs()), searched in order, and the first one holding
+    this class's firmware is the one it is mounted from: a second directory
+    would put two mounts on one container path, which is a conflicting spec.
+    There is normally one to search anyway, a board naming its own directory.
+
+    Every DSP_FIRMWARE_FILES match in it is mounted into
+    DSP_FIRMWARE_CONTAINER_DIR under the same per-DSP sub-path, so the FastRPC
+    stack in the container finds the Hexagon shell and its C++ runtime at one
+    fixed location whatever board-specific directory the host kept them in.
+    Each is mounted with the options of the glob that named it, the shell
+    read-write and the runtime read-only (see DSP_FIRMWARE_FILES).
+
+    These are the only firmware mounts a spec carries: the host directory they
+    were found in is not mounted, so what reaches the container is the files
+    its client opens and not the board directory around them.
+
+    Only the globs of cdiclass are searched, so each fastrpc class carries the
+    firmware of its own DSP: the cdsp*/ files reach the fastrpc-cdsp spec, the
+    adsp*/ files the fastrpc-adsp one and the gdsp*/ files the fastrpc-gdsp
+    one. A class with no entry in DSP_FIRMWARE_FILES mounts no file
+    individually.
+
+    No mounts at all means this host said nothing about where that DSP's
+    firmware is, or said it about a directory holding none of it, and the
+    class's spec carries its device nodes without it.
+    Nothing is looked for past what the board pointed at: on an image built
+    for a family of targets that would mean another board's firmware, which is
+    worse than none, being exactly the mismatch mounting the host's own copies
+    avoids.
+    """
+    for dspdir in dspdirs:
+        firmware = find_dsp_firmware_files(cdiclass, dspdir)
+        if not firmware:
+            logging.debug("The board directory %s holds no '%s' firmware",
+                          dspdir, cdiclass)
+            continue
+        logging.info("Resolving '%s' firmware from %s", cdiclass, dspdir)
+        mounts = {}
+        for hostpath, options in firmware:
+            relative = PurePosixPath(hostpath).relative_to(PurePosixPath(dspdir))
+            containerpath = str(PurePosixPath(DSP_FIRMWARE_CONTAINER_DIR,
+                                              relative))
+            if containerpath in mounts:
+                logging.debug("Already mounting %s at %s, skipping %s",
+                              mounts[containerpath]["hostPath"],
+                              containerpath, hostpath)
+                continue
+            logging.info("Mounting DSP file %s into the container at %s",
+                         hostpath, containerpath)
+            mounts[containerpath] = {
+                "hostPath": hostpath,
+                "containerPath": containerpath,
+                "options": list(options),
+            }
+        return list(mounts.values())
+    logging.info("No '%s' firmware for this board%s", cdiclass,
+                 " in " + ", ".join(dspdirs) if dspdirs else "")
+    return []
+
 def read_device_model() -> str | None:
     """Return the board name the host devicetree model node holds.
 
@@ -1256,7 +1413,8 @@ def generate_sockets_cdi(nickname: str, sockets: list[str]) -> list[dict]:
     is why asking for one display rather than another is enough to be pointed
     at it: a per-socket device names its own socket and nothing else, with the
     index in the value the one the device name carries (see
-    socket_env_entries()).
+    socket_env_entries()). Nothing is set at the spec level, so no variable
+    reaches a container that was not handed the socket it names.
 
     '<nickname>:all' carries every mount but names no socket: the variables
     each hold one value and would have to point at one of the sockets it hands
@@ -1408,7 +1566,7 @@ def spec_annotations(vendor: str) -> dict[str, str]:
             for key, value in SPEC_ANNOTATIONS.items()}
 
 def build_cdi_spec(cdiclass: str, devices: list[dict],
-                   enventries: list[str], mountentries: list[dict | None],
+                   mountentries: list[dict | None],
                    additionalgids: list[int] | None = None) -> dict:
     """Assemble a single CDI specification dict for one device class.
 
@@ -1419,10 +1577,16 @@ def build_cdi_spec(cdiclass: str, devices: list[dict],
     cdiclass:       device class name, suffixed onto the class's vendor for the
                     'kind' (see class_vendor())
     devices:        list of CDI device entries (as built by generate_devicenodes_cdi)
-    enventries:     list of "KEY=value" strings added to containerEdits.env
-    mountentries:   list of mount dicts; only attached for fastrpc classes
+    mountentries:   list of mount dicts attached to containerEdits.mounts; the
+                    caller decides what belongs to this class (the DSP firmware
+                    for the fastrpc classes, the sockets for the socket-backed
+                    ones, nothing for the rest)
     additionalgids: supplementary groups the container needs to reach the paths
                     this class passes through
+
+    No spec-level env is emitted: the variables naming a socket are carried by
+    the device that mounts it, so a container is told about the socket it asked
+    for and no other (see socket_container_edits()).
 
     Each of the containerEdits fields is emitted only when it has something in
     it: a class that mounts nothing or grants no group leaves the field out
@@ -1445,18 +1609,11 @@ def build_cdi_spec(cdiclass: str, devices: list[dict],
     cdi["annotations"] = spec_annotations(vendor)
     cdi["devices"] = devices
     container_edits = {}
-    # First in the map, the order the ContainerEdits struct declares it in.
-    if enventries:
-        container_edits["env"] = list(enventries)
     if additionalgids:
         container_edits["additionalGids"] = additionalgids
-    # Only bind-mount DSP firmware and devicetree for fastrpc device classes,
-    # as those are the only classes that use Hexagon binaries
-    if "fastrpc" in cdiclass:
-        # filter(None, ...) strips any None placeholders left in the pre-allocated list
-        mounts = list(filter(None, mountentries or []))
-        if mounts:
-            container_edits["mounts"] = mounts
+    mounts = list(mountentries or [])
+    if mounts:
+        container_edits["mounts"] = mounts
     if container_edits:
         cdi["containerEdits"] = container_edits
     return cdi
@@ -1528,9 +1685,6 @@ def main() -> int:
     cdsps_cdi = []
     adsps_cdi = []
     gdsps_cdi = []
-
-    audiosockets = []
-    displaysockets = []
 
     # GPU
     # Device nodes: render, card, kgsl-3d
@@ -1623,11 +1777,12 @@ def main() -> int:
         c in enabled_classes for c in fastrpc_classes
     )
 
-    dtmodelstring = read_device_model()
+    dspmounts = {c: [] for c in fastrpc_classes}
 
     if fastrpc_requested:
+        machinename = read_device_model()
         confdirs = find_dsp_conf_dirs()
-        boardconf = read_dsp_library_path(dtmodelstring, confdirs)
+        boardconf = read_dsp_library_path(machinename, confdirs)
 
         for dspclass in fastrpc_classes:
             if dspclass not in enabled_classes:
@@ -1636,66 +1791,35 @@ def main() -> int:
             searchdirs = get_firmware_search_dirs(
                 dspclass,
                 boardconf,
-                dtmodelstring)
+                machinename)
 
-            if searchdirs:
-                logging.info("Firmware directory for '%s': %s",
-                             dspclass, searchdirs[0])
+            dspmounts[dspclass] = generate_dsp_files_cdi(
+                dspclass,
+                searchdirs)
 
-    # Bind mounts into container
-    # The primary use case is passing tightly coupled files into the
-    # container, notably Hexagon binaries. The Hexagon binaries are
-    # tightly coupled to the files loaded by the in-kernel firmware
-    # loader. To lower the chance of a mismatch, Hexagon binaries found
-    # on the host will be bind mounted automatically
-    # Bind mount devicetree model if present
-    devicetreefound = 0
-    # glob.glob() always returns a list; check for non-empty to confirm the file exists
-    dtmodel = glob.glob("/sys/firmware/devicetree/base/model")
-    if dtmodel:
-        devicetreefound = 1
-        dtmodelmount ={"hostPath": "/sys/firmware/devicetree/base/model" , "containerPath": "/run/device-model", "options": ["nosuid", "ro", "bind"]}
-        logging.info("Detected %s from devicetree", dtmodelstring)
-
-    # Glob for Hexagon DSP firmware directories; the four wildcard levels match
-    # vendor/package/version/arch sub-paths under /usr/share
-    localfiles = find_devicenodes('/usr/share/*/*/*/*/dsp/')
-    mountentries = [None] * (len(localfiles) + devicetreefound)
-    mountentry = 0
-    for localfile in localfiles:
-        mountentries[mountentry] ={"hostPath": localfile , "containerPath": localfile, "options": ["nosuid", "ro", "bind"]}
-        mountentry += 1
-    if devicetreefound > 0:
-        mountentries[mountentry] = dtmodelmount
-
-
-    enventries = []
-    if dtmodelstring is not None:
-        enventries = [ "MACHINE_NAME=" + dtmodelstring ]
-
-    # Write one CDI json per device class
     cdi_sections = [
-        ('gpu',          gpu_cdi),
-        ('v4l2',         video_cdi),
-        ('camera',       camera_cdi),
-        ('audio',        audio_cdi),
-        ('display',      display_cdi),
-        ('dmaheap',      dmaheap_cdi),
-        ('fastrpc-adsp', adsps_cdi),
-        ('fastrpc-cdsp', cdsps_cdi),
-        ('fastrpc-gdsp', gdsps_cdi),
+        ('gpu',          gpu_cdi,     []),
+        ('v4l2',         video_cdi,   []),
+        ('camera',       camera_cdi,  []),
+        ('audio',        audio_cdi,   []),
+        ('display',      display_cdi, []),
+        ('dmaheap',      dmaheap_cdi, []),
+        ('fastrpc-adsp', adsps_cdi,   dspmounts['fastrpc-adsp']),
+        ('fastrpc-cdsp', cdsps_cdi,   dspmounts['fastrpc-cdsp']),
+        ('fastrpc-gdsp', gdsps_cdi,   dspmounts['fastrpc-gdsp']),
     ]
     # Only the classes this run was asked for. A default run enables every
     # known class, so every section is kept and a class whose devices have
     # gone away still has its stale spec removed; a run naming --classes keeps
     # the named ones alone, which is what leaves every other CDI spec on the
     # host untouched rather than written or removed.
-    cdi_sections = [(c, d) for c, d in cdi_sections if c in enabled_classes]
+    cdi_sections = [section for section in cdi_sections
+                    if section[0] in enabled_classes]
     dynamiccdidir = Path(destdir).joinpath('run/cdi')
     cdifilename_stem = Path(cdifilename).stem
     cdifilename_suffix = Path(cdifilename).suffix
 
-    for cdiclass, devices in cdi_sections:
+    for cdiclass, devices, classmounts in cdi_sections:
         cdipath = dynamiccdidir.joinpath(
             class_spec_filename(
                 cdiclass,
@@ -1726,11 +1850,9 @@ def main() -> int:
             continue
 
         # A variable pointing a client at a socket is on the device that
-        # mounts it, put there by generate_sockets_cdi(); what is left here is
-        # what the run found for every class alike.
-        classenv = list(enventries)
-
-        cdi = build_cdi_spec(cdiclass, devices, classenv, mountentries,
+        # mounts it, put there by generate_sockets_cdi(), so nothing is
+        # resolved per class here.
+        cdi = build_cdi_spec(cdiclass, devices, classmounts,
                              node_additional_gids(classgids.get(cdiclass)))
         if args.dry_run:
             logging.info("Dry run: skipping CDI JSON write to %s", cdipath)

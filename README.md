@@ -175,10 +175,9 @@ points the container at its own socket:
 | `display:all` | `XDG_RUNTIME_DIR=/run` |
 | `audio:all` | `XDG_RUNTIME_DIR=/run` |
 
-No socket variable is left at spec level, so a container is never told about a
-session's socket it was not handed: a variable and the mount it points at
-arrive together or not at all. (`MACHINE_NAME` is not a socket variable and
-stays on the spec, where every class shares it.)
+No spec carries a top-level `containerEdits.env` at all, so a container is
+never told about a session's socket it was not handed: a variable and the mount
+it points at arrive together or not at all.
 
 **`<class>:all` names no socket.** It hands over every socket of its class, and
 each of these variables holds one value — so a variable on it could only name
@@ -354,6 +353,38 @@ apart, so the class name is already the name of the only device there is.
     --device linux.org/display=display --rm -it mycontainer
 ```
 
+#### DSP firmware mounts
+
+The three `fastrpc` classes carry bind-mounts for the Hexagon DSP firmware on
+top of their device nodes, because those binaries are tightly coupled to what
+the in-kernel loader loads; mounting the host's copies keeps the container from
+running a mismatched pair. The files the FastRPC client opens are mounted under
+**`/usr/lib/dsp/`**, each keeping its per-DSP sub-path and nothing else of where
+it was found:
+
+| Class | Globs | Options |
+|-------|-------|---------|
+| `fastrpc-cdsp` | `cdsp*/fastrpc_shell_*` | `rw` |
+| `fastrpc-cdsp` | `cdsp*/libc++.so.1`, `cdsp*/libc++abi.so.1` | `ro` |
+| `fastrpc-adsp` | `adsp*/fastrpc_shell_*` | `rw` |
+| `fastrpc-adsp` | `adsp*/libc++.so.1`, `adsp*/libc++abi.so.1` | `ro` |
+| `fastrpc-gdsp` | `gdsp*/fastrpc_shell_*` | `rw` |
+| `fastrpc-gdsp` | `gdsp*/libc++.so.1`, `gdsp*/libc++abi.so.1` | `ro` |
+
+The shell is read-write, as the hand-maintained specs this replaces has it; the
+C++ runtime is read-only, being libraries the container loads and never writes.
+**Only the files are mounted, no directory of that tree**, so a spec carries the
+files its own DSP's client opens and no path of another's. A glob with no match
+is skipped, so a board carrying only the unsigned shell gets only that.
+
+The sub-path and basename are preserved, so `fastrpc_shell_3` and
+`fastrpc_shell_unsigned_3` both appear under their own name. The `*` after the
+DSP name is a wildcard because a multi-DSP target has one firmware directory per
+DSP: an SA8775P carries `cdsp/fastrpc_shell_3` alongside
+`cdsp1/fastrpc_shell_4`, matching its `/dev/fastrpc-cdsp` and
+`/dev/fastrpc-cdsp1` nodes, and both land under their own sub-path of
+`/usr/lib/dsp/`.
+
 #### Which board's firmware
 
 The `fastrpc` classes need to know where this board's Hexagon firmware lives.
@@ -524,6 +555,13 @@ qualcomm-cdi-generator.py: error: argument -g/--gid: 0 is not a gid that can be 
 
 ### Example session
 
+Captured on a board with no `gdsp` nodes, so there is no `fastrpc-gdsp` file. A
+run also logs the `DSP_LIBRARY_PATH` it read, the architecture each DSP
+reported, the directory each `fastrpc` class resolved its firmware from and
+every file it mounted out of it; those lines are elided below, after the
+configuration directory — see [Which board's firmware](#which-boards-firmware)
+and [DSP firmware mounts](#dsp-firmware-mounts).
+
 ```shell
 (cdi) root@ventunoq:~# qualcomm-cdi-generator.py -v
 INFO: Starting Qualcomm CDI generation
@@ -562,8 +600,6 @@ INFO: Found 0 nodes for pattern /dev/fastrpc-adsp[0-9]
 INFO: Group for 'fastrpc-adsp' nodes: 1000
 INFO: Generating CDI entries for 'fastrpc-adsp' with 1 node(s)
 INFO: Found 0 nodes for pattern /dev/fastrpc-gdsp[0-9]
-INFO: Detected Arduino Monza from devicetree
-INFO: Found 14 nodes for pattern /usr/share/*/*/*/*/dsp/
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-gpu.json
 INFO: Wrote CDI JSON: /run/cdi/linux-v4l2.json
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-camera.json
@@ -689,12 +725,7 @@ You can then pass one or more of the above entries to the runtime:
 ```shell
 (cdi) root@ventunoq:~# docker run --network host --device qualcomm.com/gpu=renderD128 --device=qualcomm.com/fastrpc-cdsp=fastrpc-cdsp:all --rm -it aiml-container:latest /bin/bash
 ```
-When using a CDI device, the container will automatically get additional metadata: the `MACHINE_NAME` environment variable, and for the `audio` and `display` classes the variables that name the mounted socket (see [The container environment](#the-container-environment)):
-```shell
-(cdi) root@ventunoq:~# docker run --network host --device=qualcomm.com/fastrpc-cdsp=fastrpc-cdsp:all --rm -it aiml-container:latest /bin/bash
-root@container:/# env | grep MACHINE
-MACHINE_NAME=Arduino Monza
-```
+When using a CDI device of the `audio` or `display` class, the container automatically gets the variables that name the mounted socket (see [The container environment](#the-container-environment)):
 
 ```shell
 (cdi) root@ventunoq:~# docker run --network host --device linux.org/display=display --device linux.org/audio=audio --rm -it mycontainer /bin/bash
@@ -724,8 +755,6 @@ INFO: Found 1 nodes for pattern /dev/fastrpc-adsp
 INFO: Found 0 nodes for pattern /dev/fastrpc-adsp[0-9]
 INFO: Group for 'fastrpc-adsp' nodes: 1000
 INFO: Generating CDI entries for 'fastrpc-adsp' with 1 node(s)
-INFO: Detected Arduino Monza from devicetree
-INFO: Found 14 nodes for pattern /usr/share/*/*/*/*/dsp/
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-fastrpc-adsp.json
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-fastrpc-cdsp.json
 INFO: Completed Qualcomm CDI generation
@@ -733,7 +762,7 @@ INFO: Completed Qualcomm CDI generation
 
 ### CDI file structure
 
-The tool writes one JSON file per device class. Each file has a `kind` of `<vendor>/<class>` and is named after that vendor — `qualcomm-gpu.json` holds `qualcomm.com/gpu` and `linux-v4l2.json` holds `linux.org/v4l2` — so a kind is readable off the file holding it. The `fastrpc` files additionally include bind-mounts for Hexagon DSP firmware found under `/usr/share/*/*/*/*/dsp/` and the devicetree model string, since those binaries are tightly coupled to the in-kernel firmware loader.
+The tool writes one JSON file per device class. Each file has a `kind` of `<vendor>/<class>` and is named after that vendor — `qualcomm-gpu.json` holds `qualcomm.com/gpu` and `linux-v4l2.json` holds `linux.org/v4l2` — so a kind is readable off the file holding it. The `fastrpc` files additionally include bind-mounts for the individual Hexagon firmware files their own DSP's FastRPC client opens, presented under `/usr/lib/dsp/` and taken from the board directory the hexagon-dsp configuration names (see [DSP firmware mounts](#dsp-firmware-mounts)), since those binaries are tightly coupled to the in-kernel firmware loader.
 
 #### Vendor namespaces
 
@@ -749,8 +778,10 @@ it; a spec in another namespace follows its own vendor instead. The option is a
 base name for one vendor, not a prefix for every kind.
 
 Each `containerEdits` field is emitted only when it has something in it, so a
-class that mounts nothing, sets no variable and grants no group carries no
-`containerEdits` at all rather than an empty one.
+class that mounts nothing and grants no group carries no `containerEdits` at all
+rather than an empty one, and a device whose socket names no variable carries no
+`env`. A spec never carries `env` of its own: the variables are on the devices
+(see [The container environment](#the-container-environment)).
 
 #### The generated-file note
 
@@ -842,7 +873,6 @@ every generated file carries it):
     }
   ],
   "containerEdits": {
-    "env": [ "MACHINE_NAME=Qualcomm Technologies, Inc. Robotics RB3gen2" ],
     "additionalGids": [ 44, 110 ]
   }
 }

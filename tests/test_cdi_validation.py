@@ -389,7 +389,7 @@ class StructuralTests(unittest.TestCase):
     """Tests for the pure spec-building helpers; no external tooling needed."""
 
     def test_kind_and_version(self):
-        spec = gen.build_cdi_spec("gpu", [], [], [])
+        spec = gen.build_cdi_spec("gpu", [], [])
         self.assertEqual(spec["cdiVersion"], gen.CDI_VERSION)
         self.assertEqual(spec["kind"], gen.CDI_VENDOR + "/gpu")
 
@@ -402,17 +402,17 @@ class StructuralTests(unittest.TestCase):
     def test_no_hooks_are_emitted(self):
         # Access is granted through additionalGids alone; the spec must never
         # ask the runtime to run a host-side hook script.
-        spec = gen.build_cdi_spec("gpu", [], [], [])
+        spec = gen.build_cdi_spec("gpu", [], [])
         self.assertNotIn("hooks", spec.get("containerEdits", {}))
 
     def test_additional_gids_emitted(self):
-        spec = gen.build_cdi_spec("v4l2", [], [], [], [44])
+        spec = gen.build_cdi_spec("v4l2", [], [], [44])
         self.assertEqual(spec.get("containerEdits", {})["additionalGids"], [44])
 
     def test_additional_gids_omitted_when_empty(self):
         # An empty list must not leave a bare "additionalGids": [] behind.
         for gids in (None, []):
-            spec = gen.build_cdi_spec("gpu", [], [], [], gids)
+            spec = gen.build_cdi_spec("gpu", [], [], gids)
             self.assertNotIn("additionalGids", spec.get("containerEdits", {}))
 
     def test_additional_gids_are_the_groups_that_were_read(self):
@@ -530,7 +530,7 @@ class StructuralTests(unittest.TestCase):
         # The note rides in the spec's own 'annotations' map, the only field
         # CDI provides for it. An underscore-prefixed spelling of our own is an
         # unknown field and fails the whole spec to unmarshal.
-        spec = gen.build_cdi_spec("gpu", [], [], [])
+        spec = gen.build_cdi_spec("gpu", [], [])
         self.assertNotIn("_annotations", spec)
         self.assertEqual(spec["annotations"],
                          gen.spec_annotations(gen.CDI_VENDOR))
@@ -540,7 +540,7 @@ class StructuralTests(unittest.TestCase):
         # The note stands in for the header comment JSON cannot carry, so it
         # has to serialise at the top of the file rather than wherever a dict
         # happens to put it. This is also the order the Spec struct declares.
-        keys = list(gen.build_cdi_spec("gpu", [], [], []))
+        keys = list(gen.build_cdi_spec("gpu", [], []))
         self.assertEqual(keys[:3], ["cdiVersion", "kind", "annotations"])
         self.assertLess(keys.index("annotations"), keys.index("devices"))
 
@@ -553,7 +553,7 @@ class StructuralTests(unittest.TestCase):
     def test_annotation_keys_follow_the_vendor_of_their_spec(self):
         # The keys are qualified with the vendor of the spec they are emitted
         # on, so a linux.org spec carries no qualcomm.com metadata.
-        spec = gen.build_cdi_spec("v4l2", [], [], [])
+        spec = gen.build_cdi_spec("v4l2", [], [])
         self.assertEqual(spec["annotations"],
                          gen.spec_annotations(gen.LINUX_VENDOR))
         for key in spec["annotations"]:
@@ -565,7 +565,7 @@ class StructuralTests(unittest.TestCase):
         for cdiclass, filename in sorted(SPEC_FILES.items()):
             vendor = (gen.LINUX_VENDOR if filename.startswith("linux-")
                       else gen.CDI_VENDOR)
-            self.assertEqual(gen.build_cdi_spec(cdiclass, [], [], [])["kind"],
+            self.assertEqual(gen.build_cdi_spec(cdiclass, [], [])["kind"],
                              vendor + "/" + cdiclass, cdiclass)
 
     def test_a_spec_file_is_named_after_its_vendor(self):
@@ -603,64 +603,53 @@ class StructuralTests(unittest.TestCase):
     def test_annotations_carry_no_timestamp_or_hostname(self):
         # Two runs probing the same devices must produce byte-identical files,
         # so a diff after an upgrade shows only what actually changed.
-        self.assertEqual(gen.build_cdi_spec("gpu", [], [], []),
-                         gen.build_cdi_spec("gpu", [], [], []))
+        self.assertEqual(gen.build_cdi_spec("gpu", [], []),
+                         gen.build_cdi_spec("gpu", [], []))
 
-    def test_mounts_only_for_fastrpc(self):
+    def test_mounts_attached_when_given(self):
+        # build_cdi_spec attaches whatever mounts the caller passes; main()
+        # decides what belongs to each class -- the DSP firmware for the
+        # fastrpc classes, the sockets for the socket-backed ones.
         mounts = [{"hostPath": "/x", "containerPath": "/x", "options": ["ro", "bind"]}]
-        gpu = gen.build_cdi_spec("gpu", [], [], mounts)
-        self.assertNotIn("mounts", gpu.get("containerEdits", {}))
-        cdsp = gen.build_cdi_spec("fastrpc-cdsp", [], [], mounts)
-        self.assertEqual(cdsp["containerEdits"]["mounts"], mounts)
-
-    def test_mount_none_placeholders_filtered(self):
-        # main() pre-allocates the mount list with None placeholders; build_cdi_spec
-        # must strip them so the emitted spec never contains null mount entries.
-        mounts = [None, {"hostPath": "/x", "containerPath": "/x", "options": ["ro", "bind"]}, None]
-        cdsp = gen.build_cdi_spec("fastrpc-cdsp", [], [], mounts)
-        self.assertEqual(len(cdsp["containerEdits"]["mounts"]), 1)
-        self.assertNotIn(None, cdsp["containerEdits"]["mounts"])
+        for cdiclass in list(gen.KNOWN_CLASSES) + ["brandnew"]:
+            spec = gen.build_cdi_spec(cdiclass, [], mounts)
+            self.assertEqual(spec["containerEdits"]["mounts"], mounts, cdiclass)
 
     def test_mounts_omitted_when_empty(self):
         # A class with no mounts must not leave a bare "mounts": [] behind.
-        for mounts in ([], None, [None]):
-            spec = gen.build_cdi_spec("fastrpc-cdsp", [], [], mounts)
+        for mounts in ([], None):
+            spec = gen.build_cdi_spec("fastrpc-cdsp", [], mounts)
             self.assertNotIn("mounts", spec.get("containerEdits", {}),
                              repr(mounts))
 
-    def test_env_passthrough(self):
-        env = ["MACHINE_NAME=Synthetic Board"]
-        spec = gen.build_cdi_spec("fastrpc-adsp", [], env, [])
-        self.assertEqual(spec["containerEdits"]["env"], env)
-
-    def test_env_omitted_when_empty(self):
-        # A run with no board name must not leave a bare "env": [] behind, the
-        # way a class with no mounts leaves no "mounts": [].
-        for env in ([], None):
-            spec = gen.build_cdi_spec("gpu", [], env, [])
-            self.assertNotIn("env", spec.get("containerEdits", {}), repr(env))
+    def test_no_spec_level_env_is_emitted(self):
+        # A variable belongs to the device that mounts the socket it names, so
+        # the spec itself sets none: there is no containerEdits.env for any
+        # class, whatever it hands over.
+        mounts = [{"hostPath": "/x", "containerPath": "/x", "options": ["ro", "bind"]}]
+        for cdiclass in list(gen.KNOWN_CLASSES) + ["brandnew"]:
+            spec = gen.build_cdi_spec(cdiclass, [], mounts, [999])
+            self.assertNotIn("env", spec["containerEdits"], cdiclass)
 
     def test_container_edits_omitted_when_there_is_nothing_to_say(self):
         # A class that mounts nothing, sets nothing and grants no group leaves
         # the whole map out rather than carrying an empty one.
-        spec = gen.build_cdi_spec("gpu", [], [], [])
+        spec = gen.build_cdi_spec("gpu", [], [])
         self.assertNotIn("containerEdits", spec)
 
-    def test_env_is_the_first_container_edit(self):
+    def test_the_container_edits_are_in_struct_order(self):
         # The order the ContainerEdits struct declares the fields in, so the
-        # variable a reader is after is at the top of the map rather than below
-        # whichever other field happens to be there.
+        # field a reader is after is where the struct says rather than wherever
+        # it happened to be added.
         mounts = [{"hostPath": "/x", "containerPath": "/x", "options": ["ro", "bind"]}]
-        spec = gen.build_cdi_spec("fastrpc-cdsp", [],
-                                  ["TEST_VAR=test"], mounts,
-                                  [999])
+        spec = gen.build_cdi_spec("fastrpc-cdsp", [], mounts, [999])
         self.assertEqual(list(spec.get("containerEdits", {})),
-                         ["env", "additionalGids", "mounts"])
+                         ["additionalGids", "mounts"])
 
     def test_is_generated_cdi_recognises_this_tool_s_own_file(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / SPEC_FILES["gpu"]
-            path.write_text(json.dumps(gen.build_cdi_spec("gpu", [], [], [])))
+            path.write_text(json.dumps(gen.build_cdi_spec("gpu", [], [])))
             self.assertTrue(gen.is_generated_cdi(path))
 
     def test_is_generated_cdi_rejects_anything_else(self):
@@ -896,7 +885,7 @@ class StructuralTests(unittest.TestCase):
             cdi_dir = Path(d) / "run" / "cdi"
             cdi_dir.mkdir(parents=True)
             stale = cdi_dir / SPEC_FILES["gpu"]
-            stale.write_text(json.dumps(gen.build_cdi_spec("gpu", [], [], [])))
+            stale.write_text(json.dumps(gen.build_cdi_spec("gpu", [], [])))
 
             self.assertEqual(run_generator(["-d", d], fake_nodes=nonodes), 0)
 
@@ -926,7 +915,7 @@ class StructuralTests(unittest.TestCase):
             cdi_dir = Path(d) / "run" / "cdi"
             cdi_dir.mkdir(parents=True)
             stale = cdi_dir / SPEC_FILES["gpu"]
-            stale.write_text(json.dumps(gen.build_cdi_spec("gpu", [], [], [])))
+            stale.write_text(json.dumps(gen.build_cdi_spec("gpu", [], [])))
             before = stale.read_text()
 
             self.assertEqual(run_generator(["-d", d, "-n"],
@@ -991,7 +980,7 @@ class StructuralTests(unittest.TestCase):
             cdi_dir.mkdir(parents=True)
             for filename in others:
                 (cdi_dir / filename).write_text(
-                    json.dumps(gen.build_cdi_spec("gpu", [], [], [])))
+                    json.dumps(gen.build_cdi_spec("gpu", [], [])))
 
             self.assertEqual(
                 run_generator(["-d", d, "--classes", "fastrpc-cdsp"],
@@ -1112,7 +1101,7 @@ class ValidationTests(unittest.TestCase):
     def test_gpu_spec_validates(self):
         nodes = ["/dev/dri/renderD128", "/dev/dri/renderD129"]
         devices = gen.generate_devicenodes_cdi("renderD", nodes)
-        spec = gen.build_cdi_spec("gpu", devices, [], [])
+        spec = gen.build_cdi_spec("gpu", devices, [])
         with tempfile.TemporaryDirectory() as d:
             self._write_spec(d, "gpu", spec)
             self._assert_valid(d)
@@ -1120,34 +1109,44 @@ class ValidationTests(unittest.TestCase):
     def test_v4l2_spec_validates(self):
         nodes = ["/dev/video%d" % i for i in range(5)]
         devices = gen.generate_devicenodes_cdi("video", nodes)
-        spec = gen.build_cdi_spec("v4l2", devices, [], [])
+        spec = gen.build_cdi_spec("v4l2", devices, [])
         with tempfile.TemporaryDirectory() as d:
             self._write_spec(d, "v4l2", spec)
             self._assert_valid(d)
 
     def test_dmaheap_spec_validates(self):
         devices = gen.generate_devicenodes_cdi("dmaheap-system", ["/dev/dma_heap/system"])
-        spec = gen.build_cdi_spec("dmaheap", devices, [], [])
+        spec = gen.build_cdi_spec("dmaheap", devices, [])
         with tempfile.TemporaryDirectory() as d:
             self._write_spec(d, "dmaheap", spec)
             self._assert_valid(d)
 
-    def test_fastrpc_spec_with_mounts_and_env_validates(self):
+    def test_fastrpc_spec_with_mounts_validates(self):
         nodes = ["/dev/fastrpc-cdsp", "/dev/fastrpc-cdsp-secure"]
         devices = gen.generate_devicenodes_cdi("fastrpc-cdsp", nodes)
         mounts = [{"hostPath": "/usr/share/foo/bar/1.0/aarch64/dsp/",
                    "containerPath": "/usr/share/foo/bar/1.0/aarch64/dsp/",
                    "options": ["nosuid", "ro", "bind"]}]
-        env = ["MACHINE_NAME=Synthetic Board"]
-        spec = gen.build_cdi_spec("fastrpc-cdsp", devices, env, mounts)
+        spec = gen.build_cdi_spec("fastrpc-cdsp", devices, mounts)
         with tempfile.TemporaryDirectory() as d:
             self._write_spec(d, "fastrpc-cdsp", spec)
+            self._assert_valid(d)
+
+    def test_socket_spec_with_device_level_env_validates(self):
+        # The variables ride on the devices rather than on the spec, so it is
+        # a device-level containerEdits.env the schema has to accept.
+        devices = gen.generate_sockets_cdi(
+            "display", ["/run/user/1000/wayland-0", "/run/user/1001/wayland-0"])
+        self.assertTrue(all("env" in d["containerEdits"] for d in devices))
+        spec = gen.build_cdi_spec("display", devices, [])
+        with tempfile.TemporaryDirectory() as d:
+            self._write_spec(d, "display", spec)
             self._assert_valid(d)
 
     def test_fastrpc_spec_with_empty_mounts_validates(self):
         # When no DSP firmware is found the generator still emits "mounts": [].
         devices = gen.generate_devicenodes_cdi("fastrpc-adsp", ["/dev/fastrpc-adsp"])
-        spec = gen.build_cdi_spec("fastrpc-adsp", devices, [], [])
+        spec = gen.build_cdi_spec("fastrpc-adsp", devices, [])
         with tempfile.TemporaryDirectory() as d:
             self._write_spec(d, "fastrpc-adsp", spec)
             self._assert_valid(d)
@@ -1723,6 +1722,17 @@ class SocketEnvTests(unittest.TestCase):
                               "XDG_RUNTIME_DIR=/custom/run"],
                  "display:all": ["XDG_RUNTIME_DIR=/custom/run"]})
 
+    def test_no_spec_sets_a_variable_of_its_own(self):
+        # Every variable is on the device that mounts the socket it names, so
+        # no spec of any class carries a top-level containerEdits.env.
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(
+                run_generator(["-d", d], sockets=FAKE_SOCKETS.values()), 0)
+            for path in sorted((Path(d) / "run" / "cdi").glob("*.json")):
+                spec = json.loads(path.read_text())
+                self.assertNotIn("env", spec.get("containerEdits", {}),
+                                 path.name)
+
     def test_only_the_socket_classes_carry_variables(self):
         # No other class names a socket, so no device of one sets anything.
         with tempfile.TemporaryDirectory() as d:
@@ -1763,3 +1773,504 @@ class SocketEnvTests(unittest.TestCase):
         for device in gen.generate_sockets_cdi("audio", ["/run/pulse/native"]):
             self.assertEqual(list(device["containerEdits"]),
                              ["env", "mounts"], device["name"])
+
+class DspArchQueryTests(unittest.TestCase):
+    """Tests for the architecture the DSP itself reports."""
+
+    def test_the_ioctl_request_matches_the_kernel_macro(self):
+        # _IOWR('R', 13, struct fastrpc_ioctl_capability) as
+        # include/uapi/asm-generic/ioctl.h encodes it: direction in the top
+        # bits, then the payload size, the type and the number.
+        request = gen.iowr_request('R', 13, gen.CAP_STRUCT.size)
+        self.assertEqual(request, gen.FASTRPC_IOCTL_GET_DSP_INFO)
+        self.assertEqual(request & 0xff, 13)
+        self.assertEqual((request >> 8) & 0xff, ord('R'))
+        self.assertEqual((request >> 16) & 0x3fff, gen.CAP_STRUCT.size)
+        self.assertEqual(request >> 30, 3)  # read | write
+
+    def test_the_payload_is_the_capability_struct(self):
+        # struct fastrpc_ioctl_capability is seven __u32: domain, attribute_id,
+        # capability and four reserved words.
+        self.assertEqual(gen.CAP_STRUCT.size, 7 * 4)
+
+    def test_every_dsp_class_names_a_node_and_a_domain(self):
+        # One entry per class rather than two mappings keyed alike, so a class
+        # cannot be given the one without the other.
+        for dspclass in ("fastrpc-cdsp", "fastrpc-adsp", "fastrpc-gdsp"):
+            devnode, domain = gen.FASTRPC_DSPS[dspclass]
+            self.assertTrue(devnode.startswith("/dev/fastrpc-"), dspclass)
+            self.assertIsInstance(domain, int)
+
+    def test_an_absent_node_reports_no_architecture(self):
+        with mock.patch.object(gen.os.path, "exists", lambda path: False):
+            self.assertIsNone(gen.get_dsp_arch_version("fastrpc-cdsp"))
+        # A class with no fastrpc node of its own is no different.
+        self.assertIsNone(gen.get_dsp_arch_version("gpu"))
+
+    def test_a_node_that_refuses_to_open_reports_no_architecture(self):
+        # EBUSY/ENODEV while the DSP is still coming up, which is when the
+        # boot-time service runs, and EACCES for a run that is not root. The
+        # OSError must not escape and cost every other class its spec.
+        for err in (OSError(16, "Device or resource busy"),
+                    OSError(19, "No such device"),
+                    OSError(13, "Permission denied")):
+            with mock.patch.object(gen.os.path, "exists", lambda path: True), \
+                    mock.patch.object(gen.os, "open",
+                                      mock.Mock(side_effect=err)):
+                self.assertIsNone(gen.get_dsp_arch_version("fastrpc-cdsp"),
+                                  err)
+
+    def test_a_rejected_query_reports_no_architecture(self):
+        with mock.patch.object(gen.os.path, "exists", lambda path: True), \
+                mock.patch.object(gen.os, "open", lambda *a, **k: 7), \
+                mock.patch.object(gen.os, "close", lambda fd: None), \
+                mock.patch.object(gen.fcntl, "ioctl",
+                                  mock.Mock(side_effect=OSError(25, "ENOTTY"))):
+            self.assertIsNone(gen.get_dsp_arch_version("fastrpc-cdsp"))
+
+    def test_the_reported_version_is_the_third_word(self):
+        # The domain and the attribute go in, the capability comes back.
+        def fake_ioctl(fd, request, payload, mutate):
+            domain, attribute = gen.CAP_STRUCT.unpack(payload)[:2]
+            self.assertEqual(domain, gen.FASTRPC_DSPS["fastrpc-cdsp"][1])
+            self.assertEqual(attribute, gen.ARCH_VER)
+            return gen.CAP_STRUCT.pack(domain, attribute, 0x73, 0, 0, 0, 0)
+
+        with mock.patch.object(gen.os.path, "exists", lambda path: True), \
+                mock.patch.object(gen.os, "open", lambda *a, **k: 7), \
+                mock.patch.object(gen.os, "close", lambda fd: None), \
+                mock.patch.object(gen.fcntl, "ioctl", fake_ioctl):
+            self.assertEqual(gen.get_dsp_arch_version("fastrpc-cdsp"), 0x73)
+
+    def test_the_version_names_the_architecture_directory(self):
+        # 0x73 is a v73 Hexagon, so the tree built for it is
+        # /usr/share/hexagon-dsp/hexagon/v73/dsp.
+        wanted = gen.DSP_ARCH_DIR + "/v73/dsp"
+        with mock.patch.object(gen, "get_dsp_arch_version", lambda c: 0x73), \
+                mock.patch.object(gen.os.path, "isdir",
+                                  lambda path: path == wanted):
+            self.assertEqual(gen.get_dsp_arch_dir("fastrpc-cdsp"), wanted)
+
+    def test_a_host_without_that_tree_falls_through(self):
+        with mock.patch.object(gen, "get_dsp_arch_version", lambda c: 0x73), \
+                mock.patch.object(gen.os.path, "isdir", lambda path: False):
+            self.assertIsNone(gen.get_dsp_arch_dir("fastrpc-cdsp"))
+
+    def test_a_dsp_that_did_not_answer_falls_through(self):
+        with mock.patch.object(gen, "get_dsp_arch_version", lambda c: None):
+            self.assertIsNone(gen.get_dsp_arch_dir("fastrpc-cdsp"))
+
+
+class DspFaultToleranceTests(unittest.TestCase):
+    """The firmware search must not cost another class its spec."""
+
+    def test_a_dsp_node_it_cannot_open_still_writes_every_spec(self):
+        # A fastrpc node returning EBUSY/ENODEV while the DSP is still coming
+        # up is exactly what the boot-time service meets, and EACCES is what a
+        # run that is not root meets. Letting the OSError escape from inside
+        # the firmware search would abort the whole generation.
+        real_open = os.open
+
+        for err in (OSError(16, "EBUSY"), OSError(19, "ENODEV"),
+                    OSError(13, "EACCES")):
+            def refuse(path, *args, **kwargs):
+                # Only the DSP node refuses; the directory fsync the atomic
+                # write does must still go through.
+                if str(path).startswith("/dev/fastrpc-"):
+                    raise err
+                return real_open(path, *args, **kwargs)
+
+            with tempfile.TemporaryDirectory() as d:
+                with mock.patch.object(gen.os, "open", refuse):
+                    self.assertEqual(run_generator(["-d", d]), 0, err)
+                written = sorted(p.name for p in
+                                 (Path(d) / "run" / "cdi").glob("*.json"))
+                self.assertIn(SPEC_FILES["gpu"], written, err)
+                self.assertIn(SPEC_FILES["fastrpc-cdsp"], written, err)
+
+
+class DspBoardConfTests(unittest.TestCase):
+    """Tests for the hexagon-dsp board configuration."""
+
+    RB3 = "Qualcomm Technologies, Inc. Robotics RB3gen2"
+    CONF = """
+machines:
+  %s:
+    DSP_LIBRARY_PATH: qcm6490/Thundercomm/RB3gen2/dsp
+""" % RB3
+
+    def _parse(self, text, path="/usr/share/qcom/conf.d/board.yaml"):
+        with mock.patch("builtins.open",
+                        lambda *a, **k: io.StringIO(text)):
+            return gen.parse_dsp_conf(path)
+
+    def test_the_machines_map_is_read(self):
+        self.assertEqual(
+            self._parse(self.CONF),
+            {self.RB3: {"DSP_LIBRARY_PATH":
+                        "qcm6490/Thundercomm/RB3gen2/dsp"}})
+
+    def test_other_sections_are_passed_over(self):
+        # What else an image keeps in there is none of this tool's business.
+        text = self.CONF + "\nsomething_else:\n  anything: 1\n"
+        self.assertIn(self.RB3, self._parse(text))
+
+    def test_settings_are_returned_as_text(self):
+        # A bare number or a bare 'yes' is YAML's to type, not this
+        # generator's to carry a non-string through.
+        text = "machines:\n  Board:\n    DSP_LIBRARY_PATH: 42\n    OTHER: yes\n"
+        self.assertEqual(self._parse(text),
+                         {"Board": {"DSP_LIBRARY_PATH": "42",
+                                    "OTHER": "True"}})
+
+    def test_a_file_that_is_not_shaped_this_way_is_empty(self):
+        for text in ("", "just a string", "- a\n- list\n",
+                     "machines: not-a-map\n", "other: {}\n"):
+            self.assertEqual(self._parse(text), {}, repr(text))
+
+    def test_unparseable_yaml_does_not_stop_the_run(self):
+        # An unreadable configuration costs the second-best answer, not the
+        # whole generation.
+        self.assertEqual(self._parse("machines:\n  - [unclosed\n"), {})
+
+    def test_an_unreadable_file_is_empty(self):
+        with mock.patch("builtins.open",
+                        mock.Mock(side_effect=OSError(13, "EACCES"))):
+            self.assertEqual(
+                gen.parse_dsp_conf("/usr/share/qcom/conf.d/board.yaml"), {})
+
+    def test_the_library_path_resolves_against_its_conf_d(self):
+        # The directory holding the conf.d is what the relative path resolves
+        # against, so the qcom conf.d gives /usr/share/qcom/<path>.
+        conffile = "/usr/share/qcom/conf.d/board.yaml"
+        with mock.patch.object(gen.glob, "glob", lambda p: [conffile]), \
+                mock.patch("builtins.open",
+                           lambda *a, **k: io.StringIO(self.CONF)):
+            self.assertEqual(
+                gen.read_dsp_library_path(self.RB3,
+                                          ["/usr/share/qcom/conf.d"]),
+                ("/usr/share/qcom/conf.d",
+                 "qcm6490/Thundercomm/RB3gen2/dsp"))
+        boarddir = "/usr/share/qcom/qcm6490/Thundercomm/RB3gen2/dsp"
+        with mock.patch.object(gen.os.path, "isdir",
+                               lambda path: path == boarddir):
+            self.assertEqual(
+                gen.dsp_firmware_board_dirs(
+                    ("/usr/share/qcom/conf.d",
+                     "qcm6490/Thundercomm/RB3gen2/dsp"), self.RB3),
+                [boarddir])
+
+    def test_a_quoted_machine_name_is_read_as_text(self):
+        # Quoting is the parser's to resolve, so a model name in quotes names
+        # the same board as one without them.
+        quoted = 'machines:\n  "Board, Inc. Thing": {DSP_LIBRARY_PATH: x/dsp}\n'
+        self.assertEqual(self._parse(quoted),
+                         {"Board, Inc. Thing": {"DSP_LIBRARY_PATH": "x/dsp"}})
+
+    def test_a_board_with_no_entry_names_nothing(self):
+        conffile = "/usr/share/qcom/conf.d/board.yaml"
+        with mock.patch.object(gen.glob, "glob", lambda p: [conffile]), \
+                mock.patch("builtins.open",
+                           lambda *a, **k: io.StringIO(self.CONF)):
+            self.assertIsNone(
+                gen.read_dsp_library_path("Some Other Board",
+                                          ["/usr/share/qcom/conf.d"]))
+
+    def test_a_host_with_no_board_name_reads_no_configuration(self):
+        self.assertIsNone(gen.read_dsp_library_path(None, gen.DSP_CONF_DIRS))
+        self.assertIsNone(gen.read_dsp_library_path("", gen.DSP_CONF_DIRS))
+
+    def test_an_entry_without_the_key_is_passed_over(self):
+        text = "machines:\n  %s:\n    OTHER: x\n" % self.RB3
+        conffile = "/usr/share/qcom/conf.d/board.yaml"
+        with mock.patch.object(gen.glob, "glob", lambda p: [conffile]), \
+                mock.patch("builtins.open",
+                           lambda *a, **k: io.StringIO(text)):
+            self.assertIsNone(
+                gen.read_dsp_library_path(self.RB3,
+                                          ["/usr/share/qcom/conf.d"]))
+
+
+class DspSymlinkTests(unittest.TestCase):
+    """Tests for the firmware directory the host's own symlinks resolve."""
+
+    def test_a_symlink_resolves_two_levels_up(self):
+        # The directory returned is the one the per-DSP sub-directories sit
+        # in, so it is the same kind of path a conf.d DSP_LIBRARY_PATH names.
+        links = {"/usr/lib/dsp/cdsp/fastrpc_shell_3":
+                 "/usr/share/qcom/sa8775p/dsp/cdsp/fastrpc_shell_3"}
+        with mock.patch.object(gen.glob, "glob", lambda p: sorted(links)), \
+                mock.patch.object(gen.os.path, "realpath",
+                                  lambda p: links.get(str(p), str(p))), \
+                mock.patch.object(gen.os.path, "exists", lambda p: True):
+            self.assertEqual(gen.resolve_dsp_firmware_dirs(),
+                             ["/usr/share/qcom/sa8775p/dsp"])
+
+    def test_a_dangling_symlink_is_passed_over(self):
+        links = {"/usr/lib/dsp/cdsp/gone": "/usr/share/qcom/x/dsp/cdsp/gone"}
+        with mock.patch.object(gen.glob, "glob", lambda p: sorted(links)), \
+                mock.patch.object(gen.os.path, "realpath",
+                                  lambda p: links.get(str(p), str(p))), \
+                mock.patch.object(gen.os.path, "exists", lambda p: False):
+            self.assertEqual(gen.resolve_dsp_firmware_dirs(), [])
+
+    def test_a_host_with_no_symlinks_names_nothing(self):
+        with mock.patch.object(gen.glob, "glob", lambda p: []):
+            self.assertEqual(gen.resolve_dsp_firmware_dirs(), [])
+            # Neither answer means no firmware is looked for at all.
+            self.assertEqual(gen.dsp_firmware_board_dirs(None, "Board"), [])
+
+    def test_the_directory_is_not_repeated(self):
+        links = {"/usr/lib/dsp/cdsp/a": "/usr/share/qcom/x/dsp/cdsp/a",
+                 "/usr/lib/dsp/cdsp/b": "/usr/share/qcom/x/dsp/cdsp/b"}
+        with mock.patch.object(gen.glob, "glob", lambda p: sorted(links)), \
+                mock.patch.object(gen.os.path, "realpath",
+                                  lambda p: links.get(str(p), str(p))), \
+                mock.patch.object(gen.os.path, "exists", lambda p: True):
+            self.assertEqual(gen.resolve_dsp_firmware_dirs(),
+                             ["/usr/share/qcom/x/dsp"])
+
+
+class DspFirmwareOrderTests(unittest.TestCase):
+    """Tests for which of the three answers wins."""
+
+    def test_the_architecture_directory_is_asked_first(self):
+        with mock.patch.object(gen, "get_dsp_arch_dir",
+                               lambda c: "/arch/v73/dsp"), \
+                mock.patch.object(gen, "dsp_firmware_board_dirs",
+                                  lambda b, m: ["/board/dsp"]):
+            self.assertEqual(
+                gen.get_firmware_search_dirs("fastrpc-cdsp", None, "Board"),
+                ["/arch/v73/dsp", "/board/dsp"])
+
+    def test_the_board_configuration_is_asked_second(self):
+        with mock.patch.object(gen, "get_dsp_arch_dir", lambda c: None), \
+                mock.patch.object(gen, "dsp_firmware_board_dirs",
+                                  lambda b, m: ["/board/dsp"]):
+            self.assertEqual(
+                gen.get_firmware_search_dirs("fastrpc-cdsp", None, "Board"),
+                ["/board/dsp"])
+
+    def test_a_host_where_none_of_the_three_answers_gets_nothing(self):
+        # Searching for a directory nothing pointed at would mean finding
+        # another board's on an image built for a family of targets, and
+        # firmware built for a different SoC is worse than none.
+        with mock.patch.object(gen, "get_dsp_arch_dir", lambda c: None), \
+                mock.patch.object(gen, "dsp_firmware_board_dirs",
+                                  lambda b, m: []):
+            self.assertEqual(
+                gen.get_firmware_search_dirs("fastrpc-cdsp", None, "Board"),
+                [])
+
+    def test_the_symlinks_answer_when_the_configuration_does_not(self):
+        with mock.patch.object(gen, "resolve_dsp_firmware_dirs",
+                               lambda: ["/linked/dsp"]):
+            self.assertEqual(gen.dsp_firmware_board_dirs(None, "Board"),
+                             ["/linked/dsp"])
+            # And when the configuration names a path that is not there.
+            with mock.patch.object(gen.os.path, "isdir", lambda p: False):
+                self.assertEqual(
+                    gen.dsp_firmware_board_dirs(("/usr/share/qcom/conf.d",
+                                                 "gone/dsp"), "Board"),
+                    ["/linked/dsp"])
+
+
+class DeviceModelTests(unittest.TestCase):
+    """Tests for the board name read off the devicetree."""
+
+    def test_the_nul_terminator_is_dropped(self):
+        with mock.patch("builtins.open",
+                        lambda *a, **k: io.StringIO("Board Name\u0000")):
+            self.assertEqual(gen.read_device_model(), "Board Name")
+
+    def test_surrounding_whitespace_is_dropped(self):
+        with mock.patch("builtins.open",
+                        lambda *a, **k: io.StringIO("  Board Name \n\u0000")):
+            self.assertEqual(gen.read_device_model(), "Board Name")
+
+    def test_a_host_with_no_model_node_has_no_name(self):
+        with mock.patch("builtins.open",
+                        mock.Mock(side_effect=FileNotFoundError())):
+            self.assertIsNone(gen.read_device_model())
+
+    def test_an_empty_node_has_no_name(self):
+        for text in ("", "\u0000", "   \u0000"):
+            with mock.patch("builtins.open",
+                            lambda *a, **k: io.StringIO(text)):
+                self.assertIsNone(gen.read_device_model(), repr(text))
+
+
+class DspFirmwareFileTests(unittest.TestCase):
+    """Tests for the DSP files mounted at the FastRPC lookup path.
+
+    These run against a real directory tree rather than a stubbed glob, so the
+    relative sub-path handling is exercised the way it will be on a target.
+    """
+
+    def _dspdir(self, *files):
+        """Create a host DSP firmware directory holding files, and return it."""
+        dspdir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, dspdir, ignore_errors=True)
+        for name in files:
+            path = dspdir / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        return str(dspdir) + "/"
+
+    def _mounts(self, dspdirs, cdiclass="fastrpc-cdsp"):
+        return {m["containerPath"]: m
+                for m in gen.generate_dsp_files_cdi(cdiclass, dspdirs)}
+
+    def test_the_shell_and_its_runtime_are_mounted(self):
+        dspdir = self._dspdir("cdsp/fastrpc_shell_3", "cdsp/libc++.so.1",
+                              "cdsp/libc++abi.so.1")
+        mounts = self._mounts([dspdir])
+        self.assertEqual(sorted(mounts),
+                         ["/usr/lib/dsp/cdsp/fastrpc_shell_3",
+                          "/usr/lib/dsp/cdsp/libc++.so.1",
+                          "/usr/lib/dsp/cdsp/libc++abi.so.1"])
+
+    def test_the_shell_is_read_write_and_the_runtime_read_only(self):
+        # The shell as the hand-maintained specs this replaces has it; the C++
+        # runtime is a library the container loads and never writes.
+        dspdir = self._dspdir("cdsp/fastrpc_shell_3", "cdsp/libc++.so.1")
+        mounts = self._mounts([dspdir])
+        self.assertEqual(
+            mounts["/usr/lib/dsp/cdsp/fastrpc_shell_3"]["options"],
+            list(gen.DSP_SHELL_MOUNT_OPTIONS))
+        self.assertIn("rw",
+                      mounts["/usr/lib/dsp/cdsp/fastrpc_shell_3"]["options"])
+        self.assertEqual(mounts["/usr/lib/dsp/cdsp/libc++.so.1"]["options"],
+                         list(gen.DSP_LIBRARY_MOUNT_OPTIONS))
+        self.assertIn("ro",
+                      mounts["/usr/lib/dsp/cdsp/libc++.so.1"]["options"])
+
+    def test_only_the_files_are_mounted_and_no_directory(self):
+        # The host directory they were found in is not mounted, so what
+        # reaches the container is the files its client opens and no more.
+        dspdir = self._dspdir("cdsp/fastrpc_shell_3")
+        for mount in gen.generate_dsp_files_cdi("fastrpc-cdsp", [dspdir]):
+            self.assertFalse(mount["hostPath"].endswith("/"),
+                             mount["hostPath"])
+            self.assertTrue(Path(mount["hostPath"]).is_file(),
+                            mount["hostPath"])
+
+    def test_the_per_dsp_sub_path_is_preserved(self):
+        # A multi-DSP target has one firmware directory per DSP, each with its
+        # own shell; the client picks the directory from the DSP it opened.
+        dspdir = self._dspdir("cdsp/fastrpc_shell_3", "cdsp1/fastrpc_shell_4")
+        self.assertEqual(sorted(self._mounts([dspdir])),
+                         ["/usr/lib/dsp/cdsp/fastrpc_shell_3",
+                          "/usr/lib/dsp/cdsp1/fastrpc_shell_4"])
+
+    def test_a_directory_holding_only_the_second_dsp_is_kept(self):
+        # The '*' after the DSP name is a wildcard, so a board whose only
+        # compute firmware sits under cdsp1/ is still resolved from it.
+        dspdir = self._dspdir("cdsp1/fastrpc_shell_4")
+        self.assertEqual(sorted(self._mounts([dspdir])),
+                         ["/usr/lib/dsp/cdsp1/fastrpc_shell_4"])
+
+    def test_an_unsigned_shell_keeps_its_own_name(self):
+        dspdir = self._dspdir("cdsp/fastrpc_shell_unsigned_3")
+        self.assertEqual(sorted(self._mounts([dspdir])),
+                         ["/usr/lib/dsp/cdsp/fastrpc_shell_unsigned_3"])
+
+    def test_a_glob_with_no_match_is_skipped(self):
+        # A board carrying only the shell gets only that.
+        dspdir = self._dspdir("cdsp/fastrpc_shell_3")
+        self.assertEqual(sorted(self._mounts([dspdir])),
+                         ["/usr/lib/dsp/cdsp/fastrpc_shell_3"])
+
+    def test_each_class_takes_its_own_dsp_firmware(self):
+        # One host directory holds the firmware of every DSP; the class
+        # decides which sub-directories it is given.
+        dspdir = self._dspdir("cdsp/fastrpc_shell_3", "adsp/fastrpc_shell_0",
+                              "gdsp0/fastrpc_shell_5")
+        self.assertEqual(sorted(self._mounts([dspdir], "fastrpc-cdsp")),
+                         ["/usr/lib/dsp/cdsp/fastrpc_shell_3"])
+        self.assertEqual(sorted(self._mounts([dspdir], "fastrpc-adsp")),
+                         ["/usr/lib/dsp/adsp/fastrpc_shell_0"])
+        self.assertEqual(sorted(self._mounts([dspdir], "fastrpc-gdsp")),
+                         ["/usr/lib/dsp/gdsp0/fastrpc_shell_5"])
+
+    def test_a_class_with_no_firmware_globs_mounts_nothing(self):
+        dspdir = self._dspdir("cdsp/fastrpc_shell_3")
+        self.assertEqual(gen.generate_dsp_files_cdi("gpu", [dspdir]), [])
+
+    def test_a_directory_holding_no_firmware_is_passed_over(self):
+        # Searched in order, and the first directory holding this class's
+        # firmware is the one it is mounted from; a second would put two
+        # mounts on one container path.
+        empty = self._dspdir("adsp/fastrpc_shell_0")
+        real = self._dspdir("cdsp/fastrpc_shell_3")
+        self.assertEqual(sorted(self._mounts([empty, real])),
+                         ["/usr/lib/dsp/cdsp/fastrpc_shell_3"])
+
+    def test_only_the_first_matching_directory_is_used(self):
+        first = self._dspdir("cdsp/fastrpc_shell_3")
+        second = self._dspdir("cdsp/fastrpc_shell_3")
+        mounts = gen.generate_dsp_files_cdi("fastrpc-cdsp", [first, second])
+        self.assertEqual(len(mounts), 1)
+        self.assertTrue(mounts[0]["hostPath"].startswith(first))
+
+    def test_a_host_with_no_firmware_directory_mounts_nothing(self):
+        # Nothing is looked for past what the board pointed at.
+        self.assertEqual(gen.generate_dsp_files_cdi("fastrpc-cdsp", []), [])
+
+    def test_every_class_resolved_by_main_has_firmware_globs(self):
+        # DSP_FIRMWARE_FILES is what says which classes have DSP firmware at
+        # all, so there is no second list to keep in step.
+        self.assertEqual(sorted(gen.DSP_FIRMWARE_FILES),
+                         sorted(c for c in gen.KNOWN_CLASSES
+                                if c.startswith("fastrpc-")))
+
+
+class DspFirmwareSpecTests(unittest.TestCase):
+    """End-to-end tests for the firmware a generated fastrpc spec carries."""
+
+    RB3 = "Qualcomm Technologies, Inc. Robotics RB3gen2"
+
+    def test_a_board_with_no_firmware_still_gets_its_dsp_nodes(self):
+        # The class's spec carries its device nodes without the firmware.
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(run_generator(["-d", d, "-C", "fastrpc-cdsp"]), 0)
+            spec = json.loads((Path(d) / "run" / "cdi"
+                               / SPEC_FILES["fastrpc-cdsp"]).read_text())
+            self.assertTrue(spec["devices"])
+            self.assertNotIn("mounts", spec.get("containerEdits", {}))
+
+    def test_no_spec_carries_the_devicetree_model_any_more(self):
+        # The /run/device-model mount and MACHINE_NAME are gone: the board
+        # name is read to resolve the firmware directory, not handed to the
+        # container.
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(
+                run_generator(["-d", d], devicetree=self.RB3,
+                              sockets=FAKE_SOCKETS.values()), 0)
+            for path in sorted((Path(d) / "run" / "cdi").glob("*.json")):
+                text = path.read_text()
+                self.assertNotIn("MACHINE_NAME", text, path.name)
+                self.assertNotIn("device-model", text, path.name)
+
+    def test_no_spec_mounts_a_usr_share_directory(self):
+        # The old /usr/share/*/*/*/*/dsp/ glob mounted whole directories, and
+        # on an image built for a family of targets, every board's.
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(
+                run_generator(["-d", d], devicetree=self.RB3), 0)
+            for path in sorted((Path(d) / "run" / "cdi").glob("*.json")):
+                spec = json.loads(path.read_text())
+                for mount in spec.get("containerEdits", {}).get("mounts", []):
+                    self.assertFalse(mount["containerPath"].startswith(
+                        "/usr/share/"), mount)
+
+    def test_only_the_fastrpc_specs_carry_firmware(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(
+                run_generator(["-d", d], devicetree=self.RB3,
+                              sockets=FAKE_SOCKETS.values()), 0)
+            for cdiclass in ("gpu", "v4l2", "dmaheap"):
+                spec = json.loads((Path(d) / "run" / "cdi"
+                                   / SPEC_FILES[cdiclass]).read_text())
+                self.assertNotIn("mounts", spec.get("containerEdits", {}),
+                                 cdiclass)
