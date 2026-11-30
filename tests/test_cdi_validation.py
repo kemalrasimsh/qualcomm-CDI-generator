@@ -28,11 +28,13 @@ or point the suite at a freshly built tool:
 """
 
 import argparse
+import fnmatch
 import importlib.util
 import json
 import logging
 import os
 import shutil
+import stat as statmod
 import subprocess
 import sys
 import tempfile
@@ -101,9 +103,10 @@ NO_FASTRPC_NODES = {probe: []
 
 
 # The file each class's spec is written to. A spec is named after the vendor
-# namespace its 'kind' is in, so the class that is nobody's hardware in
-# particular -- the kernel's video interface -- is linux-<class>.json, and the
-# Qualcomm hardware ones qualcomm-<class>.json.
+# namespace its 'kind' is in, so the three classes that are nobody's hardware
+# in particular -- the kernel's video interface, and the sound server and the
+# compositor reached over a socket -- are linux-<class>.json, and the Qualcomm
+# hardware ones qualcomm-<class>.json.
 #
 # Spelled out rather than asked of the generator: a class moving from one
 # namespace to the other renames the file a container runtime reads, so it has
@@ -111,6 +114,9 @@ NO_FASTRPC_NODES = {probe: []
 SPEC_FILES = {
     "gpu":          "qualcomm-gpu.json",
     "v4l2":         "linux-v4l2.json",
+    "camera":       "qualcomm-camera.json",
+    "audio":        "linux-audio.json",
+    "display":      "linux-display.json",
     "dmaheap":      "qualcomm-dmaheap.json",
     "fastrpc-cdsp": "qualcomm-fastrpc-cdsp.json",
     "fastrpc-adsp": "qualcomm-fastrpc-adsp.json",
@@ -121,8 +127,60 @@ SPEC_FILES = {
 # class.
 FAKE_CDI_FILES = sorted(SPEC_FILES.values())
 
+# The classes whose specs carry device nodes, and so the files those entries
+# are read back from: every class but the three socket-backed ones.
+NODE_SPEC_FILES = [SPEC_FILES[cdiclass]
+                   for cdiclass in ("v4l2", "gpu", "dmaheap", "fastrpc-cdsp",
+                                    "fastrpc-adsp", "fastrpc-gdsp")]
 
-def fake_stat(gids, fake_nodes=FAKE_NODES):
+# Host sockets the socket-backed classes look for. Keyed by class so a test can
+# present or withhold each one; withheld means the server is not running. These
+# are the per-user runtime paths, i.e. the fallback pattern of each class rather
+# than the preferred system-wide one, which is the common session layout.
+FAKE_SOCKETS = {
+    "audio": "/run/user/1000/pulse/native",
+    "camera": "/run/cam_server/le_camera_socket",
+    "display": "/run/user/1000/wayland-0",
+}
+
+# The system-wide alternatives, matched by the first pattern of each class.
+FAKE_SYSTEM_SOCKETS = {
+    "audio": "/run/pulse/native",
+    "display": "/run/wayland-0",
+}
+
+# Where each class's socket is presented inside the container: the system-wide
+# /run location, for every host layout above. A host serving the socket from
+# /run is mounted where it was found, a per-user one is lifted up to the same
+# path, and a display socket is numbered from zero whatever the host called it,
+# so the container resolves one path either way.
+CONTAINER_SOCKETS = {
+    "audio": "/run/pulse/native",
+    "camera": "/run/cam_server/le_camera_socket",
+    "display": "/run/wayland-0",
+}
+
+
+def path_matches(pattern, path):
+    """Return whether path matches a glob pattern, component by component.
+
+    A '*' must not span a '/', so '/run/user/*/wayland-*' does not match a
+    socket several directories deeper than the pattern describes -- which is
+    how glob treats a wildcard.
+
+    This deliberately re-implements what the generator's glob_matches() does
+    rather than calling it: it backs the fake glob the end-to-end tests run
+    against, so sharing the implementation would make a bug in glob_matches
+    produce a matching bug in the fixture and pass unnoticed.
+    """
+    patternparts = pattern.split("/")
+    pathparts = path.split("/")
+    return len(patternparts) == len(pathparts) and all(
+        fnmatch.fnmatchcase(pathpart, patternpart)
+        for patternpart, pathpart in zip(patternparts, pathparts))
+
+
+def fake_stat(gids, fake_nodes=FAKE_NODES, sockets=()):
     """Return an os.stat replacement reporting controlled device node groups.
 
     The generator reads the owning group of the nodes it probes, and some of
@@ -131,12 +189,19 @@ def fake_stat(gids, fake_nodes=FAKE_NODES):
     node list from a fixed mapping instead, so the resolved group is the one the
     test asked for rather than the test machine's.
 
-    gids maps a node path to the gid to report; any other synthetic node raises
-    OSError as if it were absent, which is what the generator sees on a host
-    where the class has no nodes. Every unrelated path (the temporary output
-    directory, anything pathlib stats internally) goes to the real os.stat.
+    gids maps a node path to the gid to report; any other synthetic node or
+    socket raises OSError as if it were absent, which is what the generator sees
+    on a host where the class has no nodes. Every unrelated path (the temporary
+    output directory, anything pathlib stats internally) goes to the real
+    os.stat.
+
+    The mode reported for a presented path is a socket's, since the sockets are
+    what the generator type-checks; a '.lock' path is a regular file, which is
+    what makes it something other than a socket to find_sockets().
     """
     real_stat = os.stat
+    synthetic = {node for nodes in fake_nodes.values() for node in nodes}
+    synthetic.update(sockets)
 
     def stat(path, *args, **kwargs):
         key = os.fspath(path) if isinstance(path, (str, os.PathLike)) else path
@@ -144,6 +209,18 @@ def fake_stat(gids, fake_nodes=FAKE_NODES):
         if key in gids:
             st = mock.Mock()
             st.st_gid = gids[key]
+
+            if key.endswith(".lock"):
+                st.st_mode = statmod.S_IFREG
+            else:
+                st.st_mode = statmod.S_IFSOCK
+
+            return st
+
+        if key in sockets:
+            st = mock.Mock()
+            st.st_gid = gids.get(key, 0)
+            st.st_mode = statmod.S_IFSOCK
             return st
 
         return real_stat(path, *args, **kwargs)
@@ -162,7 +239,8 @@ ALL_NODES_GID = 110
 ALL_NODES_STAT = fake_stat_all(ALL_NODES_GID)
 
 
-def run_generator(extra_argv, fake_nodes=FAKE_NODES, node_gids=None):
+def run_generator(extra_argv, fake_nodes=FAKE_NODES, node_gids=None,
+                  sockets=()):
     """Run main() with synthetic device discovery into a fresh argv.
 
     find_devicenodes is replaced with controlled node lists and the direct
@@ -170,6 +248,13 @@ def run_generator(extra_argv, fake_nodes=FAKE_NODES, node_gids=None):
     on the host hardware. node_gids maps node paths to the group to report for
     them; nodes left out of it stat as absent, so no group is named for them at
     all.
+
+    sockets lists the host sockets that exist for this run (paths, as in
+    FAKE_SOCKETS.values()); any socket not listed is reported absent, which is
+    what the generator sees when the host-side server is not running. The
+    socket patterns are served from that list rather than stubbed out, so
+    find_sockets() runs its real pattern-ordering and fallback logic against a
+    controlled host layout.
 
     Returns main()'s exit code.
     """
@@ -183,15 +268,24 @@ def run_generator(extra_argv, fake_nodes=FAKE_NODES, node_gids=None):
 
     real_glob = gen.glob.glob
 
+    socketset = set(sockets)
+    socketpatterns = {pattern for groups in gen.CLASS_SOCKET_GROUPS.values()
+                      for group in groups for pattern in group}
+
     def fake_glob(pattern, *args, **kwargs):
         if pattern == "/sys/firmware/devicetree/base/model":
             return []
+        # Serve the socket patterns from the presented set, so find_sockets()
+        # runs its real pattern-ordering/fallback logic against a controlled
+        # host layout instead of being stubbed out.
+        if pattern in socketpatterns:
+            return [path for path in socketset if path_matches(pattern, path)]
         return real_glob(pattern, *args, **kwargs)
 
     with mock.patch.object(gen, "find_devicenodes", fake_find), \
             mock.patch.object(gen.glob, "glob", fake_glob), \
             mock.patch.object(gen.os, "stat",
-                              fake_stat(node_gids or {}, fake_nodes)), \
+                              fake_stat(node_gids or {}, fake_nodes, socketset)), \
             mock.patch.object(sys, "argv", ["qualcomm-cdi-generator.py"] + extra_argv):
         # main() calls setup_logging(), which would print the generator's log
         # lines to the test console; keep the suite output clean by muting it.
@@ -836,11 +930,11 @@ class StructuralTests(unittest.TestCase):
         # script that used to relax the host nodes to 0666.
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(run_generator(["-d", d]), 0)
-            for path in sorted((Path(d) / "run" / "cdi").glob("*.json")):
-                spec = json.loads(path.read_text())
+            for filename in NODE_SPEC_FILES:
+                spec = self._spec(d, filename)
                 self.assertNotIn("hooks", spec.get("containerEdits", {}),
-                                 path.name)
-                self.assertNotIn("vendorhook", json.dumps(spec), path.name)
+                                 filename)
+                self.assertNotIn("vendorhook", json.dumps(spec), filename)
 
     def test_generated_files_carry_additional_gids(self):
         # Each class grants the groups owning its own nodes, so the container
@@ -972,8 +1066,10 @@ class ValidationTests(unittest.TestCase):
     def test_full_generator_run_validates(self):
         # Drive main() end to end with synthetic device discovery so every class
         # is produced, then validate the whole set of written files together.
+        # The sockets are presented too, so the socket-backed specs go through
+        # the validator alongside the device-node ones.
         with tempfile.TemporaryDirectory() as d:
-            rc = run_generator(["-d", d])
+            rc = run_generator(["-d", d], sockets=FAKE_SOCKETS.values())
 
             self.assertEqual(rc, 0)
             cdi_dir = Path(d) / "run" / "cdi"
@@ -1000,3 +1096,362 @@ class ValidationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SocketLookupTests(unittest.TestCase):
+    """Tests for which host socket each class picks up, and in what order."""
+
+    def _find(self, cdiclass, sockets):
+        socketset = set(sockets)
+
+        def fake_glob(pattern, *args, **kwargs):
+            return [p for p in socketset if path_matches(pattern, p)]
+
+        with mock.patch.object(gen.glob, "glob", fake_glob), \
+                mock.patch.object(gen.os, "stat",
+                                  fake_stat({}, {}, socketset)):
+            return gen.find_sockets(cdiclass)
+
+    def test_a_class_with_no_socket_is_skipped(self):
+        # The server is not running, so there is nothing for the container to
+        # connect to; this is the socket equivalent of an empty node glob.
+        for cdiclass in ("audio", "camera", "display"):
+            self.assertEqual(self._find(cdiclass, []), [], cdiclass)
+
+    def test_the_per_user_socket_is_the_fallback(self):
+        for cdiclass, path in FAKE_SOCKETS.items():
+            self.assertEqual(self._find(cdiclass, [path]), [path], cdiclass)
+
+    def test_a_system_wide_socket_wins_over_the_per_user_one(self):
+        # A host exposing both contributes only the system-wide socket: the
+        # first pattern that matches anything wins and the fallback is skipped.
+        for cdiclass, systempath in FAKE_SYSTEM_SOCKETS.items():
+            both = [systempath, FAKE_SOCKETS[cdiclass]]
+            self.assertEqual(self._find(cdiclass, both), [systempath],
+                             cdiclass)
+
+    def test_both_audio_families_are_collected(self):
+        # PulseAudio and PipeWire are separate groups, so a host running both
+        # contributes both; the preference is within a group, not across them.
+        found = self._find("audio", ["/run/user/1000/pulse/native",
+                                     "/run/user/1000/pipewire-0"])
+        self.assertEqual(sorted(found), ["/run/user/1000/pipewire-0",
+                                         "/run/user/1000/pulse/native"])
+
+    def test_a_lock_file_is_not_a_socket(self):
+        # A compositor keeps a '<socket>.lock' beside every socket it serves,
+        # and the class glob matches both. Mounting the lock would hand the
+        # container a path no client connects to.
+        found = self._find("display", ["/run/user/1000/wayland-0",
+                                       "/run/user/1000/wayland-0.lock"])
+        self.assertEqual(found, ["/run/user/1000/wayland-0"])
+
+    def test_a_runtime_dir_with_only_a_lock_is_not_a_compositor(self):
+        # A leftover lock and no socket means no compositor, so the pattern
+        # must not count as matched.
+        self.assertEqual(
+            self._find("display", ["/run/user/1000/wayland-0.lock"]), [])
+
+    def test_the_pipewire_manager_socket_is_not_mounted(self):
+        # '<socket>-manager' is a session manager's interface rather than
+        # where a client connects.
+        found = self._find("audio", ["/run/user/1000/pipewire-0",
+                                     "/run/user/1000/pipewire-0-manager"])
+        self.assertEqual(found, ["/run/user/1000/pipewire-0"])
+
+    def test_every_session_is_passed_through(self):
+        # Two users logged in means two compositors worth reaching, not one
+        # chosen session.
+        found = self._find("display", ["/run/user/1001/wayland-0",
+                                       "/run/user/1000/wayland-0"])
+        self.assertEqual(found, ["/run/user/1000/wayland-0",
+                                 "/run/user/1001/wayland-0"])
+
+    def test_sessions_are_ordered_by_uid_and_not_by_path(self):
+        # The paths sort as strings, where /run/user/10000 comes before
+        # /run/user/1002; the uid is what decides the order.
+        found = self._find("display", ["/run/user/10000/wayland-0",
+                                       "/run/user/1002/wayland-0"])
+        self.assertEqual(found, ["/run/user/1002/wayland-0",
+                                 "/run/user/10000/wayland-0"])
+
+    def test_a_system_wide_socket_sorts_ahead_of_any_session(self):
+        self.assertIsNone(gen.socket_runtime_uid("/run/wayland-0"))
+        self.assertEqual(gen.socket_runtime_uid("/run/user/1000/wayland-0"),
+                         1000)
+        # A non-numeric component is not a session directory.
+        self.assertIsNone(gen.socket_runtime_uid("/run/user/weston/wayland-0"))
+        self.assertLess(gen.socket_session_order("/run/wayland-0"),
+                        gen.socket_session_order("/run/user/0/wayland-0"))
+
+    def test_a_wildcard_does_not_span_a_directory(self):
+        # '/run/user/*/wayland-*' must not match a socket deeper than it says.
+        self.assertTrue(gen.glob_matches("/run/user/*/wayland-*",
+                                         "/run/user/1000/wayland-0"))
+        self.assertFalse(gen.glob_matches("/run/user/*/wayland-*",
+                                          "/run/user/1000/sub/wayland-0"))
+
+
+class SocketMountTests(unittest.TestCase):
+    """Tests for where each host socket is mounted inside the container."""
+
+    def _paths(self, sockets):
+        return [(m["hostPath"], m["containerPath"])
+                for m in gen.generate_mounts_cdi(sockets)]
+
+    def test_a_per_user_socket_is_lifted_to_its_run_path(self):
+        # Nothing in the container looks under /run/user/<uid>, and the host
+        # uid has no meaning inside it.
+        self.assertEqual(
+            self._paths(["/run/user/1000/pulse/native"]),
+            [("/run/user/1000/pulse/native", "/run/pulse/native")])
+        self.assertEqual(
+            self._paths(["/run/user/1000/pipewire-0"]),
+            [("/run/user/1000/pipewire-0", "/run/pipewire/pipewire-0")])
+
+    def test_the_pipewire_sockets_are_numbered_from_zero(self):
+        # Each PipeWire instance numbers its own sockets, so every session
+        # called its first one pipewire-0; the container sees a dense sequence.
+        hosts = ["/run/user/100%d/pipewire-0" % n for n in range(5)]
+        self.assertEqual(
+            [container for _, container in self._paths(hosts)],
+            ["/run/pipewire/pipewire-%d" % n for n in range(5)])
+
+    def test_a_pipewire_socket_is_renumbered_not_carried_over(self):
+        # A host whose only PipeWire socket is pipewire-3 presents it as
+        # pipewire-0, so PIPEWIRE_REMOTE names a socket that is mounted.
+        self.assertEqual(
+            self._paths(["/run/pipewire/pipewire-3"]),
+            [("/run/pipewire/pipewire-3", "/run/pipewire/pipewire-0")])
+
+    def test_two_pipewire_sockets_of_one_session_stay_distinct(self):
+        self.assertEqual(
+            [container for _, container in
+             self._paths(["/run/user/1000/pipewire-0",
+                          "/run/user/1000/pipewire-1"])],
+            ["/run/pipewire/pipewire-0", "/run/pipewire/pipewire-1"])
+
+    def test_a_system_wide_socket_keeps_its_own_path(self):
+        self.assertEqual(
+            self._paths(["/run/pulse/native"]),
+            [("/run/pulse/native", "/run/pulse/native")])
+        self.assertEqual(
+            self._paths(["/run/cam_server/le_camera_socket"]),
+            [("/run/cam_server/le_camera_socket",
+              "/run/cam_server/le_camera_socket")])
+
+    def test_the_mounts_are_read_write(self):
+        # A unix socket is useless to a client that cannot write to it.
+        mount = gen.generate_mounts_cdi(["/run/pulse/native"])[0]
+        self.assertEqual(mount["options"], list(gen.SOCKET_MOUNT_OPTIONS))
+        self.assertIn("rw", mount["options"])
+        self.assertIn("nosuid", mount["options"])
+        self.assertIn("noexec", mount["options"])
+
+    def test_the_display_sockets_are_numbered_from_zero(self):
+        # The container sees a dense sequence whatever each compositor called
+        # its own sockets, so the nth display of the host is wayland-<n-1>
+        # inside and WAYLAND_DISPLAY=wayland-0 always names a mounted socket.
+        hosts = ["/run/user/1000/wayland-0", "/run/user/1000/wayland-1",
+                 "/run/user/1001/wayland-0", "/run/user/1001/wayland-1",
+                 "/run/user/1002/wayland-0", "/run/user/1002/wayland-1"]
+        self.assertEqual(
+            [container for _, container in self._paths(hosts)],
+            ["/run/wayland-%d" % n for n in range(6)])
+
+    def test_two_sessions_numbering_from_zero_do_not_collide(self):
+        # Each compositor numbers its own sockets, so both call their first
+        # one wayland-0; renumbering is what keeps them apart.
+        self.assertEqual(
+            self._paths(["/run/user/1000/wayland-0",
+                         "/run/user/1001/wayland-0"]),
+            [("/run/user/1000/wayland-0", "/run/wayland-0"),
+             ("/run/user/1001/wayland-0", "/run/wayland-1")])
+
+    def test_a_display_socket_is_renumbered_not_carried_over(self):
+        # A compositor that started on wayland-1 has no wayland-0 at all; the
+        # container still sees its display as wayland-0.
+        self.assertEqual(
+            self._paths(["/run/user/1000/wayland-1"]),
+            [("/run/user/1000/wayland-1", "/run/wayland-0")])
+
+    def test_a_system_wide_display_socket_is_numbered_too(self):
+        self.assertEqual(self._paths(["/run/wayland-0"]),
+                         [("/run/wayland-0", "/run/wayland-0")])
+        self.assertEqual(self._paths(["/run/wayland-3"]),
+                         [("/run/wayland-3", "/run/wayland-0")])
+
+    def test_the_audio_sockets_of_two_sessions_are_suffixed(self):
+        # 'native' is a constant, so the uid was all that told the two apart;
+        # the second is suffixed rather than shadowing the first.
+        self.assertEqual(
+            self._paths(["/run/user/1000/pulse/native",
+                         "/run/user/1001/pulse/native"]),
+            [("/run/user/1000/pulse/native", "/run/pulse/native"),
+             ("/run/user/1001/pulse/native", "/run/pulse/native-1")])
+
+    def test_further_audio_sessions_each_get_their_own_suffix(self):
+        # 'native' has no number in it to renumber, so the sessions after the
+        # first are told apart by the suffix.
+        hosts = ["/run/user/100%d/pulse/native" % n for n in range(5)]
+        self.assertEqual(
+            [c for _, c in self._paths(hosts)],
+            ["/run/pulse/native"]
+            + ["/run/pulse/native-%d" % n for n in range(1, 5)])
+
+    def test_only_the_basename_is_suffixed(self):
+        # The mount point's own name has to be distinct; suffixing the
+        # directory would put the socket where the container does not look.
+        self.assertEqual(
+            gen.unique_container_path("/run/pulse/native",
+                                      {"/run/pulse/native"}),
+            "/run/pulse/native-1")
+        self.assertEqual(
+            gen.unique_container_path("/run/pulse/native", set()),
+            "/run/pulse/native")
+
+    def test_an_unexpected_collision_is_logged_rather_than_suffixed(self):
+        # The camera socket is neither renumbered nor suffixed, so a host that
+        # manages to serve one basename twice gets the later mount shadowing
+        # the earlier and a warning saying so.
+        self.assertFalse(gen.socket_suffixed_on_collision(
+            "/run/cam_server/le_camera_socket"))
+        self.assertTrue(gen.socket_suffixed_on_collision(
+            "/run/user/1000/pulse/native"))
+        # The renumbered sockets never reach the collision path at all, and
+        # the PulseAudio one is never renumbered.
+        for socket in ("/run/user/1000/wayland-0",
+                       "/run/user/1000/pipewire-0",
+                       "/run/pipewire/pipewire-0"):
+            self.assertIsNotNone(gen.socket_renumber_template(socket), socket)
+            self.assertFalse(gen.socket_suffixed_on_collision(socket), socket)
+        self.assertIsNone(gen.socket_renumber_template(
+            "/run/user/1000/pulse/native"))
+
+    def test_no_mount_exposes_a_host_uid_to_the_container(self):
+        hosts = ["/run/user/1000/pulse/native", "/run/user/1001/wayland-0",
+                 "/run/user/1000/pipewire-0"]
+        for _, container in self._paths(hosts):
+            self.assertNotIn("/run/user/", container)
+
+
+class SocketClassTests(unittest.TestCase):
+    """End-to-end tests for the camera, audio and display classes."""
+
+    def _spec(self, destdir, filename):
+        return json.loads((Path(destdir) / "run" / "cdi" / filename).read_text())
+
+    def _devices(self, spec):
+        return {d["name"]: d["containerEdits"].get("mounts", [])
+                for d in spec["devices"]}
+
+    def test_each_socket_class_is_written_when_its_server_runs(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(
+                run_generator(["-d", d], sockets=FAKE_SOCKETS.values()), 0)
+            for cdiclass in ("camera", "audio", "display"):
+                spec = self._spec(d, SPEC_FILES[cdiclass])
+                self.assertEqual(spec["kind"],
+                                 gen.class_vendor(cdiclass) + "/" + cdiclass)
+
+    def test_a_socket_class_is_skipped_when_its_server_does_not_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(run_generator(["-d", d], sockets=[]), 0)
+            written = {p.name for p in (Path(d) / "run" / "cdi").glob("*.json")}
+            for cdiclass in ("camera", "audio", "display"):
+                self.assertNotIn(SPEC_FILES[cdiclass], written, cdiclass)
+
+    def test_a_socket_class_carries_no_device_nodes(self):
+        # The socket is the whole resource; the mount rides on the device
+        # entry, so asking for the device is what bind-mounts it.
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(
+                run_generator(["-d", d], sockets=FAKE_SOCKETS.values()), 0)
+            for cdiclass in ("camera", "audio", "display"):
+                spec = self._spec(d, SPEC_FILES[cdiclass])
+                for device in spec["devices"]:
+                    self.assertNotIn("deviceNodes", device["containerEdits"],
+                                     cdiclass)
+                    self.assertTrue(device["containerEdits"]["mounts"],
+                                    cdiclass)
+
+    def test_one_socket_is_named_after_its_class(self):
+        # Which is every ordinary target, so 'linux.org/display=display' is
+        # still what a stock image asks for.
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(
+                run_generator(["-d", d], sockets=FAKE_SOCKETS.values()), 0)
+            for cdiclass in ("camera", "audio", "display"):
+                named = self._devices(self._spec(d, SPEC_FILES[cdiclass]))
+                self.assertEqual(sorted(named),
+                                 sorted([cdiclass, cdiclass + ":all"]),
+                                 cdiclass)
+                self.assertEqual(
+                    named[cdiclass][0]["containerPath"],
+                    CONTAINER_SOCKETS[cdiclass], cdiclass)
+
+    def test_several_displays_are_named_one_device_each(self):
+        # A container asking for a display is asking for one of them, not for
+        # every display on the machine.
+        sockets = ["/run/user/1000/wayland-0", "/run/user/1001/wayland-0"]
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(
+                run_generator(["-d", d, "-C", "display"], sockets=sockets), 0)
+            named = self._devices(self._spec(d, SPEC_FILES["display"]))
+            self.assertEqual(sorted(named),
+                             ["display0", "display1", "display:all"])
+            self.assertEqual(named["display0"][0]["containerPath"],
+                             "/run/wayland-0")
+            self.assertEqual(named["display1"][0]["containerPath"],
+                             "/run/wayland-1")
+            # The catch-all carries every socket of the class at once.
+            self.assertEqual(
+                [m["containerPath"] for m in named["display:all"]],
+                ["/run/wayland-0", "/run/wayland-1"])
+
+    def test_the_device_index_follows_session_order(self):
+        # display0 is the lowest-uid session's, so which device a stock image
+        # gets does not depend on the order the sockets were found in.
+        sockets = ["/run/user/1001/wayland-0", "/run/user/1000/wayland-0"]
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(
+                run_generator(["-d", d, "-C", "display"], sockets=sockets), 0)
+            named = self._devices(self._spec(d, SPEC_FILES["display"]))
+            self.assertEqual(named["display0"][0]["hostPath"],
+                             "/run/user/1000/wayland-0")
+            self.assertEqual(named["display1"][0]["hostPath"],
+                             "/run/user/1001/wayland-0")
+
+    def test_the_camera_class_names_its_one_socket_after_the_class(self):
+        # Its server has one system-wide socket and no sessions to tell apart,
+        # so the class name is already the name of the only device there is.
+        self.assertNotIn("camera", gen.SOCKET_PER_MOUNT_CLASSES)
+
+    def test_a_socket_group_reaches_additional_gids(self):
+        # A socket is mounted with the host's permissions on it, so the
+        # container joins the group owning it, exactly as for a device node.
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(
+                run_generator(["-d", d], sockets=FAKE_SOCKETS.values(),
+                              node_gids={FAKE_SOCKETS["audio"]: 29,
+                                         FAKE_SOCKETS["display"]: 1000,
+                                         FAKE_SOCKETS["camera"]: 1002}), 0)
+            for cdiclass, granted in (("audio", [29]), ("display", [1000]),
+                                      ("camera", [1002])):
+                spec = self._spec(d, SPEC_FILES[cdiclass])
+                self.assertEqual(
+                    spec["containerEdits"]["additionalGids"], granted,
+                    cdiclass)
+
+    def test_no_generated_spec_mounts_under_run_user(self):
+        # The host uid must not appear inside the container, under any class.
+        sockets = ["/run/user/1000/pulse/native", "/run/user/1000/wayland-0",
+                   "/run/cam_server/le_camera_socket"]
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(run_generator(["-d", d], sockets=sockets), 0)
+            for path in sorted((Path(d) / "run" / "cdi").glob("*.json")):
+                spec = json.loads(path.read_text())
+                for device in spec["devices"]:
+                    for mount in device["containerEdits"].get("mounts", []):
+                        self.assertNotIn("/run/user/", mount["containerPath"],
+                                         path.name)

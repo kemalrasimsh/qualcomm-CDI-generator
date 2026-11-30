@@ -15,6 +15,7 @@
 # Allow PEP 585/604 annotations (list[str], int | None) on Python 3.8/3.9.
 from __future__ import annotations
 
+import fnmatch
 import glob
 import json
 import os
@@ -28,6 +29,9 @@ import argparse
 KNOWN_CLASSES = (
     'gpu',
     'v4l2',
+    'camera',
+    'audio',
+    'display',
     'dmaheap',
     'fastrpc-cdsp',
     'fastrpc-adsp',
@@ -46,20 +50,24 @@ CDI_VERSION = "0.7.0"
 # CDI vendor namespaces a generated 'kind' is prefixed with, and the classes
 # that are not in the Qualcomm one.
 #
-# A kind names the vendor whose interface the class is, and v4l2 is nobody's in
-# particular: it is the kernel's own video interface, and nothing about the
-# spec describing it is Qualcomm specific -- the same one describes the same
-# nodes on any Linux host. It is emitted as linux.org/v4l2 and the hardware
-# classes as qualcomm.com/<class>.
+# A kind names the vendor whose interface the class is, and three of these are
+# nobody's in particular: v4l2 is the kernel's own video interface, and the
+# audio and display classes hand over a PulseAudio socket and a Wayland
+# socket. Nothing about the three is Qualcomm specific -- the same spec
+# describes the same resources on any Linux host running those servers -- so
+# they are emitted as linux.org/<class> and the hardware classes as
+# qualcomm.com/<class>.
 #
 # A spec is named on disk after the vendor it is in as well, so the file
-# holding a kind says which namespace it came from: linux.org/v4l2 is written
-# to linux-v4l2.json beside the qualcomm.com/gpu in qualcomm-gpu.json (see
+# holding a kind says which namespace it came from: linux.org/audio is written
+# to linux-audio.json beside the qualcomm.com/gpu in qualcomm-gpu.json (see
 # class_vendor() and class_spec_filename()).
 CDI_VENDOR = "qualcomm.com"
 LINUX_VENDOR = "linux.org"
 CLASS_VENDOR = {
-    'v4l2': LINUX_VENDOR,
+    'v4l2':    LINUX_VENDOR,
+    'audio':   LINUX_VENDOR,
+    'display': LINUX_VENDOR,
 }
 
 # Indentation of the generated JSON. The specs are read and diffed by hand when
@@ -96,6 +104,161 @@ SPEC_ANNOTATIONS = {
                       "system boot by the qualcomm-cdi-generator.service",
 }
 
+# Host sockets bind-mounted into the container, per device class. These classes
+# are not reached through a device node at all: the container talks to a server
+# on the host over a unix socket, so the socket is the whole resource and the
+# spec carries a mount instead of a deviceNodes entry.
+#
+# Each class lists one or more glob patterns, tried in order by find_sockets()
+# and stopping at the first that matches: a server reachable system-wide under
+# /run is preferred, and the per-user runtime directory is the fallback for the
+# usual session case. The patterns cover both layouts a Qualcomm target can
+# have:
+#   * PulseAudio accepts clients on /run/pulse/native when it runs system-wide,
+#     otherwise on the per-user runtime socket,
+#   * the camera server (qmmf/CamX) listens on /run/cam_server,
+#   * the Wayland compositor exposes its socket in /run for a system compositor,
+#     otherwise in the user runtime dir.
+# The user runtime directory is globbed rather than pinned to uid 1000, so a
+# target running these servers under a different user is still picked up.
+#
+# Inside the container they are all presented under /run, the system-wide
+# location a client is pointed at; a socket the host keeps in a per-user
+# runtime directory is normalised up to it (see SOCKET_CONTAINER_DIRS and
+# SOCKET_RENUMBERED).
+#
+# A class whose socket is absent is skipped, exactly as a class whose device
+# nodes are absent is: the server is not running, so the spec would hand the
+# container a path that cannot be connected to.
+CLASS_SOCKET_GROUPS = {
+    "audio":   (
+        ("/run/pulse/native", "/run/user/*/pulse/native"),
+        ("/run/pipewire/pipewire-*", "/run/user/*/pipewire-*"),
+    ),
+    "camera":   (
+        ("/run/cam_server/le_camera_socket",),
+    ),
+    "display":   (
+        ("/run/wayland-*", "/run/user/*/wayland-*"),
+    ),
+}
+
+# Suffixes a class's socket glob can match that must not be mounted. A Wayland
+# compositor keeps a '<socket>.lock' lock file next to every socket it serves,
+# so '/run/user/*/wayland-*' matches /run/user/1000/wayland-1 and
+# /run/user/1000/wayland-1.lock alike, and PipeWire serves a '<socket>-manager'
+# socket beside pipewire-0 that is a session manager's interface rather than
+# where a client connects.
+#
+# Mounting the lock file would hand the container a path no client connects to,
+# and give it the host compositor's lock to take. These are dropped before a
+# pattern counts as matched, so a runtime directory holding nothing but a
+# leftover lock file falls through to the next pattern instead of being taken
+# for a running compositor.
+SOCKET_IGNORE_SUFFIXES = ('.lock','-manager',)
+
+# Mount options for the sockets above. These are read-write: a unix socket is
+# useless to a client that cannot write to it.
+SOCKET_MOUNT_OPTIONS = ("nosuid", "noexec", "rw", "bind")
+
+# Container-side directory to mount a socket into, keyed by the host pattern
+# that matched it. A pattern with no entry here is mounted at its own host
+# path.
+#
+# Every socket is presented to the container at the system-wide location under
+# /run, the path a client is pointed at: a PulseAudio client with
+# PULSE_SERVER=unix:/run/pulse/native connects to exactly that socket. Nothing
+# in the container looks under /run/user/<uid>, and that directory cannot be
+# handed over wholesale either, since mounting it on /run would shadow the
+# container's own /run.
+#
+# Only the per-user host layouts need an entry here, to pull the socket up to
+# that system-wide path; a host already serving it from /run is mounted at its
+# own path by the default. So the table names one direction only: host
+# /run/user/1000/pulse/native appears as /run/pulse/native, while host
+# /run/pulse/native stays put. The renumbered sockets do not come through here
+# at all; their container path is the template's (see SOCKET_RENUMBERED).
+#
+# The host uid is globbed rather than pinned: the session these sockets belong
+# to need not run as uid 1000, and normalising the path away is what keeps the
+# host uid out of the container's view.
+SOCKET_CONTAINER_DIRS = {
+    '/run/user/*/pulse/native': '/run/pulse',
+}
+
+# Container-side name of a socket that is renumbered rather than keeping the
+# basename the host gave it, keyed by the host patterns the rule covers.
+#
+# These sockets are numbered afresh on the container side: the first display
+# passed through is /run/wayland-0, the next /run/wayland-1 and so on, and the
+# first PipeWire socket /run/pipewire/pipewire-0 upwards, in the order
+# find_sockets() returned them -- the system-wide socket first, then lowest
+# session uid first (see socket_session_order()).
+#
+# Renumbering rather than carrying the host basename over makes the container
+# path independent of how each server numbered its own sockets, which is a
+# number the container has no way to know and no reason to care about. A host
+# with two sessions runs two compositors that both called their first socket
+# wayland-0, and two PipeWire instances that both called theirs pipewire-0; a
+# host whose compositor started on wayland-1 has no wayland-0 at all. Either
+# way the container sees a dense sequence from zero, so WAYLAND_DISPLAY and
+# PIPEWIRE_REMOTE name a socket that is actually mounted and the nth of each
+# on the host is always <name>-<n-1> inside.
+#
+# The PulseAudio socket is not here: its basename is the constant 'native',
+# with no number to carry or to replace, so two sessions of it are told apart
+# by the suffix instead (see SOCKET_COLLISION_SUFFIXED).
+#
+# The mount's hostPath is what says which session a socket came from; the
+# container-side number is a position in the spec.
+SOCKET_RENUMBERED = {
+    ('/run/wayland-*', '/run/user/*/wayland-*'): '/run/wayland-%d',
+    ('/run/pipewire/pipewire-*',
+     '/run/user/*/pipewire-*'): '/run/pipewire/pipewire-%d',
+}
+
+# Host patterns whose container path is suffixed when another socket has taken
+# it already, rather than shadowing what is mounted there.
+#
+# This is the PulseAudio socket, whose sessions are told apart by nothing else
+# once the remapping has dropped the uid: /run/user/1000/pulse/native and
+# /run/user/1001/pulse/native both ask for /run/pulse/native, 'native' being a
+# constant with no number in it to renumber. The display and PipeWire sockets
+# are not here because they are renumbered and so cannot collide (see
+# SOCKET_RENUMBERED), and a socket matching neither -- the camera server's --
+# keeps the container path it was given, a host that manages to serve one
+# basename twice getting the later mount shadowing the earlier, which is
+# logged.
+SOCKET_COLLISION_SUFFIXED = (
+    '/run/pulse/native',
+    '/run/user/*/pulse/native',
+)
+
+# Classes whose spec names every socket it passes through as a device of its
+# own, ahead of the '<class>:all' device that hands over the lot.
+#
+# These are the classes a host can have several sockets of, one session's each:
+# a target with two users logged in runs two compositors and two sound servers,
+# and a container asking for a display is asking for one of them. A single
+# device carrying every mount would hand it all of them at once, with the
+# socket of a session it has nothing to do with mounted beside the one it draws
+# on.
+#
+# So each socket is named as its own device, 'audio0' and 'display0' upwards in
+# the order find_sockets() returned them, which is lowest session uid first;
+# the index is a position in the spec and the mount's hostPath is what says
+# which session it came from. A class with a single socket names it after the
+# class alone, so the plain 'display' or 'audio' a stock image asks for is
+# still what the one server there is answers to.
+#
+# '<class>:all' is emitted either way, carrying every mount for a container
+# that does want every server the host runs.
+#
+# The camera class is not listed: its server has one system-wide socket and no
+# sessions to tell apart, so the class name is already the name of the only
+# device there is.
+SOCKET_PER_MOUNT_CLASSES = ('audio', 'display')
+
 def node_gid_map(cdiclass: str, nodes: list[str] | None = None,
                  gid: int | None = None, what: str = "nodes") -> dict[str, int]:
     """Map each device node of one class to the group to grant for it.
@@ -127,7 +290,8 @@ def node_gid_map(cdiclass: str, nodes: list[str] | None = None,
     is given it on the command line, where a choice about its own identity
     belongs, or by --gid here.
 
-    what names the paths in the log lines.
+    what names the paths in the log lines; the socket-backed classes pass
+    'sockets' since they have no device node to speak of.
     """
     gidmap = {}
     for node in sorted(nodes or []):
@@ -159,9 +323,10 @@ def node_gid_map(cdiclass: str, nodes: list[str] | None = None,
 def node_additional_gids(gids: int | list[int] | None = None) -> list[int]:
     """Return the additionalGids to grant for one device class.
 
-    The device nodes a class passes through are group accessible rather than
-    world accessible: a node the runtime bind-mounts rather than re-creating
-    keeps the group the host gave it. Adding those gids to the container's
+    The host resources a class passes through are group accessible rather than
+    world accessible -- a sound server's socket is mounted with the host's
+    permissions on it, and a device node the runtime bind-mounts instead of
+    re-creating keeps the host's group too. Adding those gids to the container's
     supplementary groups makes them reachable without relaxing a mode on either
     side, which is the whole of what the spec says about access.
 
@@ -229,10 +394,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("-d", "--destdir", default="/", help="Destination root directory (default: %(default)s)")
     parser.add_argument("-c", "--cdifilename", default="qualcomm.json", help="CDI JSON filename base; the device class is inserted before the extension, e.g. qualcomm.json -> qualcomm-gpu.json (default: %(default)s)")
     parser.add_argument("-C", "--classes", default=None, help="Comma-separated list of CDI classes to generate (default: all). Available: %s" % ", ".join(KNOWN_CLASSES))
-    parser.add_argument("-g", "--gid", type=gid_argument, default=None, metavar="GID", help="gid to grant via additionalGids, replacing the group read from each host device node; must be 1 or higher")
+    parser.add_argument("-g", "--gid", type=gid_argument, default=None, metavar="GID", help="gid to grant via additionalGids, replacing the group read from each host device node and socket; must be 1 or higher")
     parser.add_argument("-n", "--dry-run", action="store_true", help="Parse and probe devices but do not write any files")
     parser.add_argument("-v", "--verbose", action="count", default=0, help="Increase verbosity (-v, -vv)")
     return parser.parse_args()
+
+def is_unix_socket(path: str) -> bool:
+    """Return whether path refers to a unix domain socket."""
+
+    try:
+        mode = os.stat(path, follow_symlinks=True).st_mode
+    except OSError as err:
+        logging.debug("Cannot stat %s: %s", path, err)
+        return False
+
+    return stat.S_ISSOCK(mode)
 
 def is_character_device(path: str) -> bool:
     """Return whether path refers to a character device."""
@@ -260,6 +436,274 @@ def find_devicenodes(deviceglob: str) -> list[str]:
     logging.debug("Nodes for %s: %s", deviceglob, files)
 
     return files
+
+def find_sockets(cdiclass: str) -> list[str]:
+    """Return the host sockets to mount for one class, keeping only those present.
+
+    The class's patterns (see CLASS_SOCKET_GROUPS) are globbed in order. A
+    system-wide socket under /run is preferred over its per-user fallback: if
+    a pattern finds one or more sockets, the immediately following fallback
+    pattern is skipped. This lets a host exposing both /run/pulse/native and
+    /run/user/<uid>/pulse/native contribute only the system-wide socket, while
+    still allowing different socket families such as PulseAudio and PipeWire to
+    be collected together.
+
+    All matches of a selected pattern are kept, since one pattern can
+    legitimately name several sockets (a compositor exposing wayland-0 and
+    wayland-1, or one per logged-in user), except that a
+    SOCKET_IGNORE_SUFFIXES path is not a socket at all and is dropped before
+    the pattern contributes anything.
+
+    The sockets are returned lowest session uid first, so the container-side
+    number a socket is given does not depend on the order they were found in
+    (see socket_session_order()).
+
+    No match from any pattern means the host-side server is not running, so
+    there is nothing for the container to connect to and the class is skipped.
+    This is the socket equivalent of an empty device node glob.
+    """
+    sockets = []
+
+    for group in CLASS_SOCKET_GROUPS.get(cdiclass, ()):
+        for pattern in group:
+            matches = []
+            for path in sorted(glob.glob(pattern)):
+                if path.endswith(SOCKET_IGNORE_SUFFIXES):
+                    logging.debug("Not a %s socket, ignoring %s", cdiclass, path)
+                    continue
+                if not is_unix_socket(path):
+                    logging.debug("Path %s matches %s but is not a socket",
+                                  path, pattern)
+                    continue
+
+                matches.append(path)
+
+            if matches:
+                sockets.extend(matches)
+                break
+
+    sockets = sorted(sockets, key=socket_session_order)
+
+    for path in sockets:
+        logging.info("Found %s socket: %s", cdiclass, path)
+
+    return sockets
+
+def socket_runtime_uid(socket: str) -> int | None:
+    """Return the uid whose runtime directory holds a socket.
+
+    None for a socket that is not in a per-user runtime directory at all, which
+    is a server running system-wide: /run/wayland-0 belongs to no session and
+    has no uid to read, while /run/user/1000/wayland-0 gives 1000.
+
+    The uid is read from the path rather than stat()ed off the socket because
+    it is the directory that decides which session a socket belongs to, and
+    that is what the caller is choosing between. A path whose uid component is
+    not a number is treated as having none: /run/user is only globbed for the
+    numbered directories logind creates there.
+    """
+    parts = PurePosixPath(socket).parts
+    if parts[1:3] == ('run', 'user') and len(parts) > 3 and parts[3].isdigit():
+        return int(parts[3])
+    return None
+
+def socket_session_order(socket: str) -> tuple[int, str]:
+    """Return the sort key putting the lowest-uid session's sockets first.
+
+    The order decides which container-side number each socket is given (see
+    generate_mounts_cdi()), so it is the uid that is compared and not the path:
+    the paths sort as strings, where /run/user/10000 comes before
+    /run/user/1002, and the display a stock image connects to with no
+    configuration should not hinge on that. The path breaks a tie, keeping the
+    sockets of one session in the order the compositor numbered them.
+
+    A socket with no runtime uid is served system-wide and sorts first, ahead
+    of any session's. Nothing mixes the two in practice -- find_sockets() stops
+    at one pattern, so a class carries either layout and not both.
+    """
+    sessionuid = socket_runtime_uid(socket)
+    return (-1 if sessionuid is None else sessionuid, socket)
+
+def glob_matches(pattern: str, path: str) -> bool:
+    """Return whether path matches a glob pattern, component by component.
+
+    fnmatch alone would let a '*' span a '/', so '/run/user/*/wayland-*' would
+    match a socket several directories deeper than the pattern describes.
+    Comparing the components pairwise keeps a wildcard within one path
+    component, the way glob.glob() treats it.
+    """
+    patternparts = pattern.split("/")
+    pathparts = path.split("/")
+    return len(patternparts) == len(pathparts) and all(
+        fnmatch.fnmatchcase(pathpart, patternpart)
+        for patternpart, pathpart in zip(patternparts, pathparts))
+
+def socket_renumber_template(socket: str) -> str | None:
+    """Return the container path template a socket is renumbered into, if any.
+
+    None for a socket that keeps the basename the host gave it. See
+    SOCKET_RENUMBERED for which sockets are renumbered and why.
+    """
+    for patterns, template in SOCKET_RENUMBERED.items():
+        if any(glob_matches(pattern, socket) for pattern in patterns):
+            return template
+    return None
+
+def socket_container_path(socket: str) -> str:
+    """Return the in-container path to mount one host socket at.
+
+    Defaults to the host path itself, which for a socket served system-wide
+    from /run is already where a client in the container looks. A socket
+    matching a SOCKET_CONTAINER_DIRS pattern is instead placed in that
+    directory under the same basename, which is what lifts a per-user runtime
+    socket to its /run location, so the container resolves one path whatever
+    the host layout is.
+
+    A renumbered socket does not come through here at all; its container path
+    is the template's, numbered by generate_mounts_cdi().
+    """
+    for pattern, containerdir in SOCKET_CONTAINER_DIRS.items():
+        if glob_matches(pattern, socket):
+            remapped = str(PurePosixPath(containerdir, PurePosixPath(socket).name))
+            logging.debug("Mounting %s into the container at %s", socket, remapped)
+            return remapped
+    return socket
+
+def generate_mounts_cdi(sockets: list[str]) -> list[dict]:
+    """Build the containerEdits mount entries for a list of host sockets.
+
+    Each socket is bind-mounted where a client in the container resolves it
+    with no extra configuration: at its system-wide /run path, which is its own
+    host path for a host serving it there and a remapped one for a host keeping
+    it in a per-user runtime directory (see socket_container_path()). The
+    mounts are read-write because a unix socket cannot be used by a client that
+    may not write to it.
+
+    A display or PipeWire socket is numbered rather than named after the host
+    basename: the first display is mounted at /run/wayland-0 and the second at
+    /run/wayland-1, the first PipeWire socket at /run/pipewire/pipewire-0 and
+    so on in session order, so the container sees a dense sequence from zero
+    whatever each server called its own sockets (see SOCKET_RENUMBERED).
+    Numbering cannot collide, so these need no further handling.
+
+    The PulseAudio socket is not numbered -- its basename is the constant
+    'native', with no number in it -- so two sessions of it want the same
+    container path: /run/user/1000/pulse/native and /run/user/1001/pulse/native
+    both ask for /run/pulse/native, the uid having been all that told them
+    apart. Such a path is suffixed by unique_container_path() --
+    it matches SOCKET_COLLISION_SUFFIXED -- giving /run/pulse/native-1, so no
+    session's socket is lost, none is shadowed, and every one of them still
+    sits in the directory a client looks in. The unsuffixed path goes to the
+    lowest-uid session because find_sockets() returns them in that order; a
+    container wanting another is pointed at it with
+    PULSE_SERVER=unix:/run/pulse/native-1.
+
+    Any other socket keeps the container path it was given. Two of them on one
+    path is then a host this generator did not expect, so the spec carries both
+    mounts, the later shadowing the earlier, and says so.
+    """
+    mounts = []
+    taken = {}
+    counters = {}
+    for socket in sockets:
+        template = socket_renumber_template(socket)
+        if template is not None:
+            index = counters.get(template, 0)
+            counters[template] = index + 1
+            containerpath = template % index
+            logging.debug("Mounting %s into the container at %s",
+                          socket, containerpath)
+        else:
+            containerpath = socket_container_path(socket)
+            if containerpath in taken:
+                if socket_suffixed_on_collision(socket):
+                    containerpath = unique_container_path(containerpath,
+                                                          set(taken))
+                else:
+                    logging.warning("Container path %s is mounted from %s already, "
+                                    "so %s shadows it inside the container",
+                                    containerpath, taken[containerpath], socket)
+        taken[containerpath] = socket
+        mounts.append({"hostPath": socket, "containerPath": containerpath,
+                       "options": list(SOCKET_MOUNT_OPTIONS)})
+    return mounts
+
+def socket_suffixed_on_collision(socket: str) -> bool:
+    """Say whether a socket's container path is suffixed when it is taken.
+
+    True for a socket matching SOCKET_COLLISION_SUFFIXED, the PulseAudio one,
+    whose sessions are told apart by nothing else once the remapping has
+    dropped the uid. False for every other socket that is not renumbered --
+    the camera server's -- which keeps the container path it was given and
+    shadows whatever is mounted there.
+    """
+    return any(glob_matches(pattern, socket)
+               for pattern in SOCKET_COLLISION_SUFFIXED)
+
+def unique_container_path(containerpath: str, taken: set[str]) -> str:
+    """Return containerpath, suffixed if it is already taken by another mount.
+
+    The suffix is '-<n>' appended to the basename, counting from 1 and skipping
+    whatever is taken already, so a third socket asking for /run/pulse/native
+    becomes /run/pulse/native-2 rather than reusing the /run/pulse/native-1 the
+    second one took. The counter is also what keeps a host that really does
+    serve /run/pulse/native-1 itself from being collided with by a generated
+    name.
+
+    The directory is left alone and only the last path component is suffixed,
+    since it is the mount point's own name that has to be distinct; suffixing
+    the directory instead would put the socket somewhere the container does not
+    look.
+    """
+    if containerpath not in taken:
+        return containerpath
+    base = PurePosixPath(containerpath)
+    index = 1
+    while True:
+        candidate = str(base.with_name("%s-%d" % (base.name, index)))
+        if candidate not in taken:
+            logging.info("Container path %s is already mounted, using %s",
+                         containerpath, candidate)
+            return candidate
+        index += 1
+
+def generate_sockets_cdi(nickname: str, sockets: list[str]) -> list[dict]:
+    """Build the CDI device entries for a socket-backed class.
+
+    These classes pass through no device node: the resource is the socket, so
+    the mount rides on the device entry and asking for the device is what
+    bind-mounts it.
+
+    A class in SOCKET_PER_MOUNT_CLASSES names every socket as a device of its
+    own, since a host can run several of them and a container asking for a
+    display wants one of them rather than all. A class with a single socket
+    names it after the class itself, so the plain 'display' a stock image asks
+    for is what the one server there is answers to.
+
+    '<nickname>:all' carries every mount either way.
+    """
+    if not sockets:
+        logging.debug("No sockets found for '%s'; no CDI entries generated",
+                      nickname)
+        return []
+    logging.info("Generating CDI entries for '%s' with %d socket(s)",
+                 nickname, len(sockets))
+    mounts = generate_mounts_cdi(sockets)
+    devices = []
+    if nickname in SOCKET_PER_MOUNT_CLASSES:
+        for index, mount in enumerate(mounts):
+            # One device per socket, named by its position among them, or
+            # after the class itself when it is the only socket there is.
+            name = nickname if len(mounts) == 1 else nickname + str(index)
+            device = {"name": name, "containerEdits": {"mounts": [mount]}}
+            logging.debug("CDI socket entry: %s", device)
+            devices.append(device)
+    else:
+        devices.append({"name": nickname,
+                        "containerEdits": {"mounts": mounts}})
+    devices.append({"name": nickname + ":all",
+                    "containerEdits": {"mounts": mounts}})
+    return devices
 
 def generate_devicenodes_cdi(nickname: str, filesglob: list[str],
                              pernode: bool = True,
@@ -463,7 +907,7 @@ def main() -> int:
     logging.info("Config: destdir=%s, cdifilename=%s, dry_run=%s", args.destdir, args.cdifilename, args.dry_run)
     logging.info("Groups to grant: %s",
                  args.gid if args.gid is not None
-                 else "from the host device nodes")
+                 else "from the host device nodes and sockets")
 
     if args.classes is not None:
         requested = [c.strip() for c in args.classes.split(',')]
@@ -492,6 +936,9 @@ def main() -> int:
     # Default empty results for all classes.
     gpu_cdi = []
     video_cdi = []
+    camera_cdi = []
+    audio_cdi = []
+    display_cdi = []
     dmaheap_cdi = []
     cdsps_cdi = []
     adsps_cdi = []
@@ -523,6 +970,27 @@ def main() -> int:
         videonodes = find_devicenodes('/dev/video*')
         resolve_gids('v4l2', videonodes)
         video_cdi = generate_devicenodes_cdi('video', videonodes)
+
+    # Camera
+    # Socket mounts: cam_server
+    if 'camera' in enabled_classes:
+        camerasockets = find_sockets('camera')
+        resolve_gids('camera', camerasockets, "sockets")
+        camera_cdi = generate_sockets_cdi('camera', camerasockets)
+
+    # Audio
+    # Socket mounts: pulse, pipewire
+    if 'audio' in enabled_classes:
+        audiosockets = find_sockets('audio')
+        resolve_gids('audio', audiosockets, "sockets")
+        audio_cdi = generate_sockets_cdi('audio', audiosockets)
+
+    # Display
+    # Socket mounts: wayland
+    if 'display' in enabled_classes:
+        displaysockets = find_sockets('display')
+        resolve_gids('display', displaysockets, "sockets")
+        display_cdi = generate_sockets_cdi('display', displaysockets)
 
     # DMA heap
     # Device nodes: /dev/dma_heap/*system
@@ -591,6 +1059,9 @@ def main() -> int:
     cdi_sections = [
         ('gpu',          gpu_cdi),
         ('v4l2',         video_cdi),
+        ('camera',       camera_cdi),
+        ('audio',        audio_cdi),
+        ('display',      display_cdi),
         ('dmaheap',      dmaheap_cdi),
         ('fastrpc-adsp', adsps_cdi),
         ('fastrpc-cdsp', cdsps_cdi),

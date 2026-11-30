@@ -72,29 +72,32 @@ The tool probes the hardware and writes one CDI JSON file per device class under
 |--------|-----------|---------|-------------|
 | `-d` | `--destdir` | `/` | Root directory for all output paths |
 | `-c` | `--cdifilename` | `qualcomm.json` | CDI filename base for the `qualcomm.com` specs; the device class is inserted before the extension, e.g. `qualcomm.json` → `qualcomm-gpu.json`. A spec in another vendor namespace is named after that vendor instead, e.g. `linux-v4l2.json` |
-| `-C` | `--classes` | all | Comma-separated list of CDI classes to generate. Available: `gpu`, `v4l2`, `dmaheap`, `fastrpc-cdsp`, `fastrpc-adsp`, `fastrpc-gdsp` |
-| `-g` | `--gid` | from the host nodes | gid to grant via `additionalGids`, replacing the group read from each host device node; must be 1 or higher |
+| `-C` | `--classes` | all | Comma-separated list of CDI classes to generate. Available: `gpu`, `v4l2`, `camera`, `audio`, `display`, `dmaheap`, `fastrpc-cdsp`, `fastrpc-adsp`, `fastrpc-gdsp` |
+| `-g` | `--gid` | from the host paths | gid to grant via `additionalGids`, replacing the group read from each host device node and socket; must be 1 or higher |
 | `-n` | `--dry-run` | off | Probe devices but do not write any files |
 | `-v` | `--verbose` | off | Increase verbosity; use `-vv` for debug output |
 
 ### Device classes
 
-Each class becomes one CDI file and is written only when the hardware it
-describes is actually present:
+Each class becomes one CDI file and is written only when the hardware or
+host-side server it describes is actually present:
 
 > **Note:** no class depends on another. A host with no DSP node at all (none
 > of the `fastrpc` nodes in the table below) gets no `fastrpc` file and still
-> gets its `gpu`, `v4l2` and `dmaheap` ones — each describes what it found and
-> nothing else.
+> gets its `gpu`, `v4l2`, `camera`, `audio`, `display` and `dmaheap` ones —
+> each describes what it found and nothing else.
 
-| Class | Kind | Device nodes |
-|-------|------|--------------|
-| `gpu` | `qualcomm.com/gpu` | `/dev/dri/renderD*`, `/dev/dri/card*`, `/dev/kgsl-3d*` |
-| `v4l2` | `linux.org/v4l2` | `/dev/video*` (all of them) |
-| `dmaheap` | `qualcomm.com/dmaheap` | `/dev/dma_heap/*system` |
-| `fastrpc-cdsp` | `qualcomm.com/fastrpc-cdsp` | `/dev/fastrpc-cdsp`, `/dev/fastrpc-cdsp[0-9]` |
-| `fastrpc-adsp` | `qualcomm.com/fastrpc-adsp` | `/dev/fastrpc-adsp`, `/dev/fastrpc-adsp[0-9]` |
-| `fastrpc-gdsp` | `qualcomm.com/fastrpc-gdsp` | `/dev/fastrpc-gdsp[0-9]` |
+| Class | Kind | Device nodes | Mounts |
+|-------|------|--------------|--------|
+| `gpu` | `qualcomm.com/gpu` | `/dev/dri/renderD*`, `/dev/dri/card*`, `/dev/kgsl-3d*` | — |
+| `v4l2` | `linux.org/v4l2` | `/dev/video*` (all of them) | — |
+| `camera` | `qualcomm.com/camera` | — | `/run/cam_server/le_camera_socket` |
+| `audio` | `linux.org/audio` | — | `/run/pulse/native`, else `/run/user/*/pulse/native` |
+| `display` | `linux.org/display` | — | `/run/wayland-*`, else `/run/user/*/wayland-*` |
+| `dmaheap` | `qualcomm.com/dmaheap` | `/dev/dma_heap/*system` | — |
+| `fastrpc-cdsp` | `qualcomm.com/fastrpc-cdsp` | `/dev/fastrpc-cdsp`, `/dev/fastrpc-cdsp[0-9]` | — |
+| `fastrpc-adsp` | `qualcomm.com/fastrpc-adsp` | `/dev/fastrpc-adsp`, `/dev/fastrpc-adsp[0-9]` | — |
+| `fastrpc-gdsp` | `qualcomm.com/fastrpc-gdsp` | `/dev/fastrpc-gdsp[0-9]` | — |
 
 Only character devices are passed through. A glob over `/dev` matches whatever
 is there, and a runtime cannot make a device node of a directory or a regular
@@ -131,6 +134,133 @@ Note that the GPU nodes frequently span two groups — the render node belongs t
 `render` while the card node belongs to `video` — which is handled per node; see
 [Group access](#group-access).
 
+#### Socket-backed classes
+
+`camera`, `audio` and `display` pass through no device node at all. The
+container reaches the host camera server, sound server and compositor over a
+unix socket, so the socket is the whole resource: the mount rides on the device
+entry, and requesting `linux.org/audio=audio` is what bind-mounts it.
+
+Each socket is bind-mounted `nosuid,noexec,rw,bind` — read-write because a
+socket is useless to a client that cannot write to it.
+
+##### Where the sockets are looked for
+
+Each class is searched for system-wide under `/run` first and in the per-user
+runtime directory second, and **the first pattern that matches anything wins**:
+
+| Class | System-wide | Per-user fallback |
+|-------|-------------|-------------------|
+| `camera` | `/run/cam_server/le_camera_socket` | — |
+| `audio` | `/run/pulse/native` | `/run/user/*/pulse/native` |
+| `audio` | `/run/pipewire/pipewire-*` | `/run/user/*/pipewire-*` |
+| `display` | `/run/wayland-*` | `/run/user/*/wayland-*` |
+
+PulseAudio and PipeWire are separate groups, so a host running both contributes
+both; the preference is within a group, not across them. The runtime directory
+is globbed rather than pinned to uid 1000, so a target running these servers
+under a different user is still picked up.
+
+A class whose server is not running is skipped, exactly as a class whose device
+nodes are absent is. A `<socket>.lock` file beside a Wayland socket and
+PipeWire's `<socket>-manager` are dropped before a pattern counts as matched, so
+a runtime directory holding nothing but a leftover lock file is not taken for a
+running compositor.
+
+##### Where the sockets are mounted
+
+Inside the container every socket appears at its system-wide location under
+`/run`, the path a client is pointed at. A socket the host keeps in a per-user
+runtime directory is lifted up to that path, so the host uid never appears
+inside the container:
+
+| Host path | Container path |
+|-----------|----------------|
+| `/run/pulse/native` | `/run/pulse/native` |
+| `/run/user/1000/pulse/native` | `/run/pulse/native` |
+| `/run/cam_server/le_camera_socket` | `/run/cam_server/le_camera_socket` |
+
+`/run/user/<uid>` cannot be handed over wholesale instead: mounting it on `/run`
+would shadow the container's own `/run`.
+
+##### The numbered sockets
+
+The Wayland and PipeWire sockets are **numbered afresh on the container side**
+rather than keeping the name the host gave them. The first socket of each kind
+passed through is mounted at `-0`, the next at `-1`, and so on:
+
+| Host path | Container path |
+|-----------|----------------|
+| `/run/user/1000/wayland-0` | `/run/wayland-0` |
+| `/run/user/1000/wayland-1` | `/run/wayland-1` |
+| `/run/user/1001/wayland-0` | `/run/wayland-2` |
+| `/run/user/1001/wayland-1` | `/run/wayland-3` |
+| `/run/user/1002/wayland-0` | `/run/wayland-4` |
+| `/run/user/1002/wayland-1` | `/run/wayland-5` |
+| `/run/user/1000/pipewire-0` | `/run/pipewire/pipewire-0` |
+| `/run/user/1001/pipewire-0` | `/run/pipewire/pipewire-1` |
+| `/run/user/1002/pipewire-0` | `/run/pipewire/pipewire-2` |
+| `/run/user/1003/pipewire-0` | `/run/pipewire/pipewire-3` |
+| `/run/user/1004/pipewire-0` | `/run/pipewire/pipewire-4` |
+
+The number each server gave its own socket is not something the container can
+know or has reason to care about. A host with two sessions runs two compositors
+that both called their first socket `wayland-0`, and two PipeWire instances that
+both called theirs `pipewire-0`; a host whose compositor started on `wayland-1`
+has no `wayland-0` at all. Numbering from zero gives the container a dense
+sequence either way, so `wayland-0` and `pipewire-0` always name a socket that is
+actually mounted and the *n*th of each on the host is always `<name>-<n-1>`
+inside.
+
+> **Note:** the container path therefore does not mirror the host basename. On a
+> host serving only `/run/user/1000/wayland-1`, that socket is `wayland-0`
+> inside the container.
+
+The order is the same one the device names follow: a socket served system-wide
+from `/run` belongs to no session and comes first, then the sessions lowest uid
+first. The mount's `hostPath` is what says which session a socket came from; the
+container-side number is a position in the spec.
+
+##### The PulseAudio socket is suffixed instead
+
+`pulse/native` has no number in it to renumber — `native` is a constant, and the
+uid was all that told two sessions apart — so the sessions after the first are
+suffixed rather than shadowing it:
+
+| Host path | Container path |
+|-----------|----------------|
+| `/run/user/1000/pulse/native` | `/run/pulse/native` |
+| `/run/user/1001/pulse/native` | `/run/pulse/native-1` |
+| `/run/user/1002/pulse/native` | `/run/pulse/native-2` |
+| `/run/user/1003/pulse/native` | `/run/pulse/native-3` |
+| `/run/user/1004/pulse/native` | `/run/pulse/native-4` |
+
+No session's socket is lost, none is shadowed, and every one of them still sits
+in the directory a client looks in. The unsuffixed path goes to the lowest-uid
+session, so it is stable across runs, and a container wanting another is pointed
+at it with `PULSE_SERVER=unix:/run/pulse/native-1`.
+
+The camera socket is neither numbered nor suffixed; a host that manages to serve
+one basename twice gets the later mount shadowing the earlier, which is logged.
+
+##### One device per socket
+
+`audio` and `display` **name every socket they pass through as a device of its
+own** — `audio0`, `display0` and upwards — because a host can run several of
+each, one per session, and a container asking for a display is asking for one of
+them, not for every display on the machine.
+
+A class with a single socket, which is every ordinary target, names it after the
+class itself, so `linux.org/display=display` is still what a stock image asks
+for. `display:all` and `audio:all` carry every socket of the class at once.
+`camera` has one system-wide socket and no sessions to tell apart, so the class
+name is already the name of the only device there is.
+
+```shell
+# docker run --device qualcomm.com/camera=camera --device linux.org/audio=audio \
+    --device linux.org/display=display --rm -it mycontainer
+```
+
 #### DMA heap names
 
 A target can expose the system heap under the plain name, the vendor-qualified
@@ -149,8 +279,8 @@ and `dmaheap-system:all` hands over every heap found.
 
 ### Group access
 
-A container reaches the device nodes a spec hands it by being put into the
-groups that own them. That is `containerEdits.additionalGids`: the groups
+A container reaches the device nodes and sockets a spec hands it by being put
+into the groups that own them. That is `containerEdits.additionalGids`: the groups
 owning the host paths the class passes through, added to the container's
 supplementary groups and nothing else — no group is picked for the container,
 which is also what makes `--gid` a replacement rather than an addition.
@@ -159,7 +289,7 @@ Access is expressed entirely within the CDI spec. The generated files carry no
 `hooks`, so nothing of the generator's runs on the host at container start, and
 the permissions of the host device nodes are never changed.
 
-The group is read from the host node, because that is the group the driver and
+The group is read from the host path, because that is the group the driver and
 its udev rules actually hand the device to, and it varies per board — a render
 node is `render` on one target and the container user's primary group on
 another. Reading it keeps the spec matched to the hardware it was generated on
@@ -192,6 +322,10 @@ the container:
 | `gpu` | `renderD128` and `kgsl-3d0` 110, `card0` 44 | `[ 44, 110 ]` |
 | `v4l2` | every `/dev/video*` 44 | `[ 44 ]` |
 | `dmaheap` | `/dev/dma_heap/system` 1000 | `[ 1000 ]` |
+| `audio` | socket 29 | `[ 29 ]` |
+
+For the socket-backed classes the group is read from the socket rather than a
+device node; everything else is identical.
 
 A container whose user needs one of those groups as a supplementary group gets
 it from the spec; one that needs some other group is given it on the `docker
@@ -259,7 +393,7 @@ qualcomm-cdi-generator.py: error: argument -g/--gid: 0 is not a gid that can be 
 (cdi) root@ventunoq:~# qualcomm-cdi-generator.py -v
 INFO: Starting Qualcomm CDI generation
 INFO: Config: destdir=/, cdifilename=qualcomm.json, dry_run=False
-INFO: Groups to grant: from the host device nodes
+INFO: Groups to grant: from the host device nodes and sockets
 INFO: Found 1 nodes for pattern /dev/dri/renderD*
 INFO: Found 1 nodes for pattern /dev/dri/card*
 INFO: Found 1 nodes for pattern /dev/kgsl-3d*
@@ -272,6 +406,15 @@ INFO: Generating CDI entries for 'gpu' with 3 node(s)
 INFO: Found 30 nodes for pattern /dev/video*
 INFO: Group for 'v4l2' nodes: 44
 INFO: Generating CDI entries for 'video' with 30 node(s)
+INFO: Found camera socket: /run/cam_server/le_camera_socket
+INFO: Group for 'camera' sockets: 1002
+INFO: Generating CDI entries for 'camera' with 1 socket(s)
+INFO: Found audio socket: /run/user/1000/pulse/native
+INFO: Group for 'audio' sockets: 29
+INFO: Generating CDI entries for 'audio' with 1 socket(s)
+INFO: Found display socket: /run/user/1000/wayland-0
+INFO: Group for 'display' sockets: 1000
+INFO: Generating CDI entries for 'display' with 1 socket(s)
 INFO: Found 1 nodes for pattern /dev/dma_heap/*system
 INFO: Group for 'dmaheap' nodes: 1000
 INFO: Generating CDI entries for 'dmaheap-system' with 1 node(s)
@@ -288,6 +431,9 @@ INFO: Detected Arduino Monza from devicetree
 INFO: Found 14 nodes for pattern /usr/share/*/*/*/*/dsp/
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-gpu.json
 INFO: Wrote CDI JSON: /run/cdi/linux-v4l2.json
+INFO: Wrote CDI JSON: /run/cdi/qualcomm-camera.json
+INFO: Wrote CDI JSON: /run/cdi/linux-audio.json
+INFO: Wrote CDI JSON: /run/cdi/linux-display.json
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-dmaheap.json
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-fastrpc-adsp.json
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-fastrpc-cdsp.json
@@ -299,6 +445,12 @@ Server:
   /etc/cdi
   /var/run/cdi
  Discovered Devices:
+  cdi: linux.org/audio=audio
+  cdi: linux.org/audio=audio:all
+  cdi: linux.org/display=display
+  cdi: linux.org/display=display:all
+  cdi: qualcomm.com/camera=camera
+  cdi: qualcomm.com/camera=camera:all
   cdi: qualcomm.com/dmaheap=dmaheap-system
   cdi: qualcomm.com/dmaheap=dmaheap-system:all
   cdi: qualcomm.com/fastrpc-adsp=fastrpc-adsp
@@ -344,11 +496,14 @@ Server:
 [...]
 (cdi) root@ventunoq:~# cdi classes
 CDI device classes found:
-  0. dmaheap (1 vendors: qualcomm.com)
-  1. fastrpc-adsp (1 vendors: qualcomm.com)
-  2. fastrpc-cdsp (1 vendors: qualcomm.com)
-  3. gpu (1 vendors: qualcomm.com)
-  4. v4l2 (1 vendors: linux.org)
+  0. audio (1 vendors: linux.org)
+  1. camera (1 vendors: qualcomm.com)
+  2. display (1 vendors: linux.org)
+  3. dmaheap (1 vendors: qualcomm.com)
+  4. fastrpc-adsp (1 vendors: qualcomm.com)
+  5. fastrpc-cdsp (1 vendors: qualcomm.com)
+  6. gpu (1 vendors: qualcomm.com)
+  7. v4l2 (1 vendors: linux.org)
 (cdi) root@ventunoq:~# cdi devices
 CDI devices found:
   0. linux.org/v4l2=video0
@@ -412,7 +567,7 @@ classes it was asked for — the GPU, video and heap nodes are not looked at:
 (cdi) root@ventunoq:~# qualcomm-cdi-generator.py --classes fastrpc-cdsp,fastrpc-adsp -v
 INFO: Starting Qualcomm CDI generation
 INFO: Config: destdir=/, cdifilename=qualcomm.json, dry_run=False
-INFO: Groups to grant: from the host device nodes
+INFO: Groups to grant: from the host device nodes and sockets
 INFO: Found 1 nodes for pattern /dev/fastrpc-cdsp
 INFO: Found 0 nodes for pattern /dev/fastrpc-cdsp[0-9]
 INFO: Group for 'fastrpc-cdsp' nodes: 1000
