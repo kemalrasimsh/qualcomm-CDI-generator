@@ -15,6 +15,7 @@
 # Allow PEP 585/604 annotations (list[str], int | None) on Python 3.8/3.9.
 from __future__ import annotations
 
+import fcntl
 import fnmatch
 import glob
 import json
@@ -22,9 +23,16 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
+import struct
 import sys
 import logging
 import argparse
+
+# PyYAML. The hexagon-dsp board configuration is YAML and is read with it (see
+# parse_dsp_conf()), which is the one thing this script needs from outside the
+# standard library: an image installing that configuration installs a parser
+# for it too, and a host with neither resolves its firmware the other way.
+import yaml
 
 KNOWN_CLASSES = (
     'gpu',
@@ -307,6 +315,203 @@ SOCKET_ENV_VARS = (
 SOCKET_RUNTIME_DIR_VAR = 'XDG_RUNTIME_DIR'
 SOCKET_RUNTIME_DIR = '/run'
 
+# Host directory holding one firmware tree per Hexagon architecture, and the
+# sub-directory of a tree the per-DSP directories sit in.
+#
+# A DSP reports the architecture version it runs (see get_dsp_arch_version()),
+# and the tree built for it is DSP_ARCH_DIR/v<version>/dsp. This is the DSP's
+# own answer to which firmware it loads, so it needs no table and cannot go
+# stale against the image; it is the first of the three ways the firmware
+# directory is resolved.
+DSP_ARCH_DIR = '/usr/share/hexagon-dsp/hexagon'
+DSP_ARCH_FIRMWARE_SUBDIR = 'dsp'
+
+# Directories the hexagon-dsp packaging drops its board configuration in, and
+# the key it names the firmware directory with.
+#
+# Each conf.d holds one YAML file per board family, naming a relative firmware
+# directory per devicetree model:
+#
+#     machines:
+#       Qualcomm Technologies, Inc. Robotics RB3gen2:
+#         DSP_LIBRARY_PATH: qcm6490/Thundercomm/RB3gen2/dsp
+#
+# That is the board's own answer to which firmware it loads, so it is what the
+# generator asks after the architecture tree (see DSP_ARCH_DIR): the model read
+# off the devicetree picks the entry, and DSP_LIBRARY_PATH resolved against the
+# directory holding the conf.d gives the host firmware directory (see
+# read_dsp_library_path()). No SoC id table and no per-board path compiled in
+# here can go stale against the image the way one keyed off
+# /sys/devices/soc0/soc_id did.
+#
+# Both locations are searched, in this order: the qcom one is where the
+# qualcomm-linux images install it and the hexagon-dsp one where the package of
+# that name does.
+DSP_CONF_DIRS = ('/usr/share/qcom/conf.d', '/usr/share/hexagon-dsp/conf.d')
+DSP_CONF_GLOBS = ('*.yaml', '*.yml')
+DSP_CONF_MACHINES_KEY = 'machines'
+DSP_LIBRARY_PATH_KEY = 'DSP_LIBRARY_PATH'
+
+# Host directory the rpcd services populate with symlinks into the booted
+# board's firmware directory, and the glob matching the files in it.
+#
+# This is the third way to find that directory, for an image with no conf.d:
+# cdsprpcd and its siblings symlink dsp/<dsp>/* in here on startup, so
+# resolving a symlink leads back to the directory they picked (see
+# resolve_dsp_firmware_dirs()). A target that installs real files here instead
+# of symlinks resolves to the files themselves, which answers the same
+# question.
+DSP_SYMLINK_DIR = '/usr/lib/dsp'
+DSP_SYMLINK_GLOB = '/usr/lib/dsp/*/*'
+
+# The attribute_id naming the Hexagon architecture the DSP runs, and the
+# payload FASTRPC_IOCTL_GET_DSP_INFO carries it in:
+#
+#     struct fastrpc_ioctl_capability {
+#         __u32 domain;
+#         __u32 attribute_id;
+#         __u32 capability;
+#         __u32 reserved[4];
+#     };
+#
+# The domain and the attribute go in, the capability comes back and the
+# reserved words come back as they were sent (see get_dsp_arch_version()).
+ARCH_VER = 6
+CAP_STRUCT = struct.Struct("=7I")
+
+# The fastrpc device node and the FastRPC domain of each DSP class, one entry
+# per class rather than two mappings keyed alike, so a class cannot be given
+# the one without the other.
+FASTRPC_DSPS = {
+    'fastrpc-adsp': ('/dev/fastrpc-adsp', 0),
+    'fastrpc-cdsp': ('/dev/fastrpc-cdsp', 3),
+    'fastrpc-gdsp': ('/dev/fastrpc-gdsp0', 5),
+}
+
+# The request number the kernel's _IOWR(type, nr, size) encodes, from
+# include/uapi/asm-generic/ioctl.h: the direction in the top bits, then the
+# payload size, the type and the number. The widths are named as that header
+# names them, so the request can be checked against it rather than read as one
+# opaque integer.
+_IOC_NRBITS = 8
+_IOC_TYPEBITS = 8
+_IOC_SIZEBITS = 14
+_IOC_TYPESHIFT = _IOC_NRBITS
+_IOC_SIZESHIFT = _IOC_TYPESHIFT + _IOC_TYPEBITS
+_IOC_DIRSHIFT = _IOC_SIZESHIFT + _IOC_SIZEBITS
+_IOC_WRITE = 1
+_IOC_READ = 2
+
+def iowr_request(ioc_type: str, nr: int, size: int) -> int:
+    """Return the ioctl request number _IOWR(ioc_type, nr, size) expands to."""
+    return ((_IOC_READ | _IOC_WRITE) << _IOC_DIRSHIFT
+            | size << _IOC_SIZESHIFT
+            | ord(ioc_type) << _IOC_TYPESHIFT
+            | nr)
+
+FASTRPC_IOCTL_GET_DSP_INFO = iowr_request('R', 13, CAP_STRUCT.size)
+
+def get_dsp_arch_version(dspclass: str) -> int | None:
+    """Return the Hexagon architecture version one class's DSP reports.
+
+    The answer is what FASTRPC_IOCTL_GET_DSP_INFO gives for that class's
+    FastRPC domain: 0x68 for a v68 Hexagon, 0x73 for a v73, and so on. It is
+    what names the firmware tree built for that architecture (see
+    get_dsp_arch_dir()).
+
+    None means the DSP did not answer, which is a host this cannot be asked of
+    rather than an error: a class with no fastrpc node of its own, a node that
+    is not there, one that refuses to open, or a query the driver rejected.
+    The firmware is then looked for the other ways instead.
+    """
+    devnode, domain = FASTRPC_DSPS.get(dspclass, (None, None))
+
+    if not devnode or not os.path.exists(devnode):
+        return None
+
+    # Opened in its own try: the node can be there and still refuse to open,
+    # a fastrpc device returning EBUSY/ENODEV while the DSP is still coming up
+    # being the case at boot and EACCES the case for a run that is not root.
+    # Letting that OSError escape would abort the whole generation from inside
+    # the firmware search and cost every other class its spec.
+    try:
+        fd = os.open(devnode, os.O_RDWR)
+    except OSError as err:
+        logging.debug("Cannot open %s for the ARCH_VER query: %s", devnode, err)
+        return None
+
+    try:
+        payload = CAP_STRUCT.pack(domain, ARCH_VER, 0, 0, 0, 0, 0)
+        response = fcntl.ioctl(fd, FASTRPC_IOCTL_GET_DSP_INFO, payload, True)
+        # The third word is the answer; the rest comes back as it was sent.
+        return CAP_STRUCT.unpack(response)[2]
+    except OSError as err:
+        logging.debug("ARCH_VER query failed for %s: %s", devnode, err)
+        return None
+    finally:
+        os.close(fd)
+
+def get_dsp_arch_dir(dspclass: str) -> str | None:
+    """Return the firmware directory built for this class's DSP architecture.
+
+    The version the DSP reports names a tree of its own, so the directory is
+    DSP_ARCH_DIR/v<version>/dsp and the per-DSP sub-directories sit inside it
+    (see DSP_ARCH_DIR). This is the first of the ways the firmware directory is
+    found.
+
+    None means there is no such directory to hand over: a DSP that did not
+    report its architecture, or a host carrying no tree for the one it did.
+    """
+    capability = get_dsp_arch_version(dspclass)
+
+    if capability is None:
+        logging.info("%s: unable to query ARCH_VER", dspclass)
+        return None
+
+    logging.info("%s: ARCH_VER raw=%u (0x%x)", dspclass, capability, capability)
+
+    arch = "v%x" % (capability & 0xff)
+
+    path = str(PurePosixPath(DSP_ARCH_DIR, arch, DSP_ARCH_FIRMWARE_SUBDIR))
+
+    logging.info("%s: checking architecture directory %s", dspclass, path)
+
+    if os.path.isdir(path):
+        logging.info("%s: using architecture directory %s", dspclass, path)
+        return path
+
+    logging.info("%s: architecture directory not found: %s", dspclass, path)
+
+    return None
+
+def get_firmware_search_dirs(
+        dspclass: str,
+        boardconf,
+        machinename) -> list[str]:
+    """Return the firmware directories to take one class's files from.
+
+    Best answer first: the architecture tree the DSP itself reported, then what
+    the board configuration or the host's own symlinks named (see
+    dsp_firmware_board_dirs()). An empty list means none of the three answered,
+    and nothing is guessed at on the board's behalf.
+    """
+    dirs = []
+
+    # The architecture directory the DSP itself reports, asked first.
+    archdir = get_dsp_arch_dir(dspclass)
+
+    if archdir:
+        dirs.append(archdir)
+
+    # The directory the board configuration names, asked second.
+    boarddirs = dsp_firmware_board_dirs(
+        boardconf,
+        machinename)
+
+    dirs.extend(boarddirs)
+
+    return dirs
+
 def node_gid_map(cdiclass: str, nodes: list[str] | None = None,
                  gid: int | None = None, what: str = "nodes") -> dict[str, int]:
     """Map each device node of one class to the group to grant for it.
@@ -571,6 +776,201 @@ def socket_session_order(socket: str) -> tuple[int, str]:
     """
     sessionuid = socket_runtime_uid(socket)
     return (-1 if sessionuid is None else sessionuid, socket)
+
+def find_dsp_conf_dirs() -> list[str]:
+    """Return the hexagon-dsp conf.d directories this host has.
+
+    Both DSP_CONF_DIRS are looked for, in order, so an image that installs the
+    configuration under either name is found. A host with neither has no board
+    configuration to read and is answered by the symlinks instead (see
+    resolve_dsp_firmware_dirs()).
+    """
+    confdirs = [confdir for confdir in DSP_CONF_DIRS
+                if os.path.isdir(confdir)]
+    for confdir in confdirs:
+        logging.info("Found DSP configuration directory: %s", confdir)
+    if not confdirs:
+        logging.info("No DSP configuration directory (%s)",
+                     ", ".join(DSP_CONF_DIRS))
+    return confdirs
+
+def parse_dsp_conf(conffile: str) -> dict[str, dict[str, str]]:
+    """Return the machines map of one hexagon-dsp configuration file.
+
+    The file is YAML and is read as YAML, so the SPDX header and the schema
+    annotation it carries cost nothing, quoting and indentation are the
+    parser's to resolve, and a file the packaging reshapes within the format
+    is still read the way the rest of the image reads it.
+
+    Only the one shape this needs is taken from the document: the
+    DSP_CONF_MACHINES_KEY mapping of devicetree model to a mapping of keys,
+    DSP_LIBRARY_PATH among them. Every other section is passed over, so what
+    else an image chooses to keep in there is none of this generator's
+    business.
+
+    safe_load() rather than load(): the file is a board description to read,
+    not code to run, and nothing in it may construct a Python object.
+
+    An empty map answers a file that cannot be read, is not valid YAML, or is
+    not shaped this way. None of the three stops the run: the firmware is
+    resolvable from the host's own symlinks as well (see
+    resolve_dsp_firmware_dirs()), so an unreadable configuration costs the
+    second-best answer and not the whole generation.
+
+    The names and the settings are returned as text, since a model name is
+    only ever compared and a library path only ever joined -- a bare 'yes' or
+    a bare number in there is YAML's to type and not this generator's to carry
+    a non-string through.
+    """
+    try:
+        with open(conffile, "r") as conf:
+            document = yaml.safe_load(conf)
+    except OSError as err:
+        logging.info("Cannot read the DSP configuration %s: %s", conffile, err)
+        return {}
+    except yaml.YAMLError as err:
+        logging.warning("Cannot parse the DSP configuration %s: %s",
+                        conffile, err)
+        return {}
+    machines = (document.get(DSP_CONF_MACHINES_KEY)
+                if isinstance(document, dict) else None)
+    if not isinstance(machines, dict):
+        logging.debug("%s holds no '%s' mapping", conffile,
+                      DSP_CONF_MACHINES_KEY)
+        return {}
+    return {str(machine): {str(key): str(value)
+                           for key, value in settings.items()}
+            for machine, settings in machines.items()
+            if isinstance(settings, dict)}
+
+def read_dsp_library_path(machinename: str | None,
+                          confdirs: list[str]) -> tuple[str, str] | None:
+    """Return (conf.d directory, DSP_LIBRARY_PATH) for this board, or None.
+
+    Every configuration file in confdirs is read in turn and the first one
+    naming this board's devicetree model wins, which is what resolves the
+    firmware directory the image itself says the board loads.
+
+    The conf.d directory is returned alongside the path because both follow
+    from it: the directory holding it is what the relative path resolves
+    against, so the qcom conf.d gives /usr/share/qcom/<DSP_LIBRARY_PATH> and
+    the hexagon-dsp one /usr/share/hexagon-dsp/<DSP_LIBRARY_PATH>.
+
+    None means no file named this model -- a board the image has no entry for,
+    or a host with no model to match -- and the firmware is then looked for the
+    other ways (see dsp_firmware_board_dirs()).
+    """
+    if not machinename:
+        return None
+    for confdir in confdirs:
+        for confglob in DSP_CONF_GLOBS:
+            for conffile in sorted(glob.glob(str(PurePosixPath(confdir,
+                                                               confglob)))):
+                machines = parse_dsp_conf(conffile)
+                settings = machines.get(machinename)
+                if not settings:
+                    logging.debug("%s names no entry for '%s'",
+                                  conffile, machinename)
+                    continue
+                librarypath = settings.get(DSP_LIBRARY_PATH_KEY)
+                if not librarypath:
+                    logging.info("%s names '%s' but sets no %s", conffile,
+                                 machinename, DSP_LIBRARY_PATH_KEY)
+                    continue
+                logging.info("%s sets %s=%s for '%s'", conffile,
+                             DSP_LIBRARY_PATH_KEY, librarypath, machinename)
+                return confdir, librarypath
+    return None
+
+def resolve_dsp_firmware_dirs() -> list[str]:
+    """Return the firmware directories the host's DSP symlinks point into.
+
+    DSP_SYMLINK_GLOB matches what the rpcd services put in DSP_SYMLINK_DIR,
+    one symlink per firmware file, so resolving them leads back to the board
+    directory those services picked -- the same answer the configuration would
+    have given, for an image that carries no configuration. A target that
+    installs real files there rather than symlinks resolves to the files
+    themselves, which says the same thing.
+
+    This is the last place the firmware is looked for: a host where neither
+    this nor the configuration names a directory gets no firmware mounts, and
+    nothing is guessed at on its behalf.
+
+    The directory returned is the one the per-DSP sub-directories sit in, two
+    levels up from a resolved file, so it is the same kind of path a conf.d
+    DSP_LIBRARY_PATH names and the per-DSP sub-path of every file is kept.
+    """
+    dspdirs = []
+    for link in sorted(glob.glob(DSP_SYMLINK_GLOB)):
+        try:
+            target = os.path.realpath(link)
+        except OSError as err:
+            logging.debug("Cannot resolve %s: %s", link, err)
+            continue
+        if not os.path.exists(target):
+            logging.debug("%s points at %s, which is not there", link, target)
+            continue
+        dspdir = str(PurePosixPath(target).parent.parent)
+        if dspdir not in dspdirs:
+            logging.info("%s resolves the DSP firmware directory %s",
+                         link, dspdir)
+            dspdirs.append(dspdir)
+    return dspdirs
+
+def dsp_firmware_board_dirs(boardconf: tuple[str, str] | None,
+                            machinename: str | None) -> list[str]:
+    """Return this board's own DSP firmware directories, best answer first.
+
+    boardconf is what the board configuration said, if anything (see
+    read_dsp_library_path()): a conf.d entry for this devicetree model names
+    the firmware directory the image itself says the board loads, which is the
+    one answer that cannot be a guess. The relative path it holds is resolved
+    against the directory holding that conf.d.
+
+    A host with no configuration, or none naming this board, falls back to
+    resolving the symlinks the rpcd services left in DSP_SYMLINK_DIR. That is
+    the directory the host's own stack picked, so it answers the same question
+    a step further removed.
+
+    An empty list means neither said anything, and nothing is looked for that
+    the host did not point at. machinename is carried for warning messages.
+    """
+    if boardconf:
+        confdir, librarypath = boardconf
+        boarddir = str(PurePosixPath(confdir).parent.joinpath(librarypath))
+        if os.path.isdir(boarddir):
+            return [boarddir]
+        logging.info("%s names %s, which is not a directory on this host",
+                     DSP_LIBRARY_PATH_KEY, boarddir)
+    boarddirs = resolve_dsp_firmware_dirs()
+    if not boarddirs:
+        logging.warning("Neither the DSP configuration nor %s names a firmware "
+                        "directory for '%s'; the fastrpc specs carry no "
+                        "firmware", DSP_SYMLINK_DIR, machinename)
+    return boarddirs
+
+def read_device_model() -> str | None:
+    """Return the board name the host devicetree model node holds.
+
+    This is the board name used when resolving the DSP firmware configuration.
+
+    None means there is no board name to use, from a host with no model node
+    at all or one whose node could not be read.
+
+    The node is NUL-terminated and the terminator is dropped, along with any
+    whitespace around the name.
+    """
+    try:
+        with open('/sys/firmware/devicetree/base/model', "r") as modelnode:
+            machinename = modelnode.read().replace('\x00', '').strip()
+    except OSError as err:
+        logging.debug("Cannot read the board name from devicetree: %s", err)
+        return None
+    if not machinename:
+        logging.debug("The devicetree model holds no board name")
+        return None
+    logging.debug("Read board name from devicetree: %s", machinename)
+    return machinename
 
 def glob_matches(pattern: str, path: str) -> bool:
     """Return whether path matches a glob pattern, component by component.
@@ -1209,6 +1609,39 @@ def main() -> int:
         resolve_gids('fastrpc-gdsp', gdsps)
         gdsps_cdi = generate_devicenodes_cdi('fastrpc-gdsp', gdsps)
 
+    # FastRPC / DSP firmware
+    # Where this board's Hexagon firmware is, resolved per class: the
+    # architecture the DSP itself reports, else the board configuration, else
+    # the host's own symlinks. What is mounted out of it is decided separately.
+    fastrpc_classes = (
+        'fastrpc-cdsp',
+        'fastrpc-adsp',
+        'fastrpc-gdsp',
+    )
+
+    fastrpc_requested = any(
+        c in enabled_classes for c in fastrpc_classes
+    )
+
+    dtmodelstring = read_device_model()
+
+    if fastrpc_requested:
+        confdirs = find_dsp_conf_dirs()
+        boardconf = read_dsp_library_path(dtmodelstring, confdirs)
+
+        for dspclass in fastrpc_classes:
+            if dspclass not in enabled_classes:
+                continue
+
+            searchdirs = get_firmware_search_dirs(
+                dspclass,
+                boardconf,
+                dtmodelstring)
+
+            if searchdirs:
+                logging.info("Firmware directory for '%s': %s",
+                             dspclass, searchdirs[0])
+
     # Bind mounts into container
     # The primary use case is passing tightly coupled files into the
     # container, notably Hexagon binaries. The Hexagon binaries are
@@ -1217,17 +1650,12 @@ def main() -> int:
     # on the host will be bind mounted automatically
     # Bind mount devicetree model if present
     devicetreefound = 0
-    dtmodelstring = None
     # glob.glob() always returns a list; check for non-empty to confirm the file exists
     dtmodel = glob.glob("/sys/firmware/devicetree/base/model")
     if dtmodel:
         devicetreefound = 1
         dtmodelmount ={"hostPath": "/sys/firmware/devicetree/base/model" , "containerPath": "/run/device-model", "options": ["nosuid", "ro", "bind"]}
-        modeldtnode = open("/sys/firmware/devicetree/base/model", "r")
-        # remove literal Null terminator during read
-        dtmodelstring = str(modeldtnode.read()).replace('\u0000', '')
         logging.info("Detected %s from devicetree", dtmodelstring)
-        modeldtnode.close()
 
     # Glob for Hexagon DSP firmware directories; the four wildcard levels match
     # vendor/package/version/arch sub-paths under /usr/share

@@ -14,7 +14,7 @@ files](#validating-generated-cdi-files)).
 
 ## Requirements
 
-The main tool only requires python3 to generate a CDI. To consume it, you need a container runtime like podman or docker.
+The main tool requires python3 and PyYAML (`python3-yaml`, or `PyYAML` from pip) to generate a CDI — the hexagon-dsp board configuration it reads to resolve the DSP firmware directory is YAML. The import is unconditional, so a host without it writes no specs at all. To consume the CDI you need a container runtime like podman or docker.
 
 Recent versions of Podman (5.6.x) and Docker (28.3.x) work out of the box, for earlier Docker versions (26.x–27.x) you'll need a `/etc/docker/daemon.json` file:
 
@@ -353,6 +353,48 @@ apart, so the class name is already the name of the only device there is.
 # docker run --device qualcomm.com/camera=camera --device linux.org/audio=audio \
     --device linux.org/display=display --rm -it mycontainer
 ```
+
+#### Which board's firmware
+
+The `fastrpc` classes need to know where this board's Hexagon firmware lives.
+The directory is resolved three ways, in this order, and the first one that
+answers is where the firmware comes from:
+
+1. **The architecture the DSP reports.** A `FASTRPC_IOCTL_GET_DSP_INFO` query on
+   the class's device node returns the Hexagon architecture version, so
+   `/usr/share/hexagon-dsp/hexagon/v<version>/dsp` is the tree built for it.
+   This is the DSP's own answer and needs no table.
+2. **The board configuration.** The hexagon-dsp packaging installs a YAML file
+   per board family in `/usr/share/qcom/conf.d` or
+   `/usr/share/hexagon-dsp/conf.d` naming a `DSP_LIBRARY_PATH` per devicetree
+   model:
+
+   ```yaml
+   machines:
+     Qualcomm Technologies, Inc. Robotics RB3gen2:
+       DSP_LIBRARY_PATH: qcm6490/Thundercomm/RB3gen2/dsp
+   ```
+
+   The model read off the devicetree picks the entry, and the path resolved
+   against the directory holding that `conf.d` is the firmware directory —
+   `/usr/share/qcom/qcm6490/Thundercomm/RB3gen2/dsp` for the entry above.
+   Parsed with `yaml.safe_load()`: it is a board description to read, not code
+   to run. No SoC id table and no per-board path is compiled into the
+   generator, so nothing here can go stale against the image.
+3. **The host's own symlinks.** An image carrying no configuration has the
+   symlinks the rpcd services leave in `/usr/lib/dsp` resolved instead, which
+   leads back to the directory they picked.
+
+**A host where none of the three answers gets no firmware mounts** and nothing
+is guessed at: searching for a directory nothing pointed at would mean, on an
+image built for a family of targets, finding another board's — and firmware
+built for a different SoC is worse than none.
+
+The architecture query is fault tolerant. A node that is present but refuses to
+open — `EBUSY` or `ENODEV` while the DSP is still coming up, which is when the
+boot-time service runs, or `EACCES` for a run that is not root — reports no
+architecture instead of raising, so one unopenable DSP node cannot abort the run
+and cost every other class its spec.
 
 #### DMA heap names
 

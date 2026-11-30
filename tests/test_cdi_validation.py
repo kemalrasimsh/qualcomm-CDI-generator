@@ -30,6 +30,7 @@ or point the suite at a freshly built tool:
 import argparse
 import fnmatch
 import importlib.util
+import io
 import json
 import logging
 import os
@@ -132,6 +133,14 @@ FAKE_CDI_FILES = sorted(SPEC_FILES.values())
 NODE_SPEC_FILES = [SPEC_FILES[cdiclass]
                    for cdiclass in ("v4l2", "gpu", "dmaheap", "fastrpc-cdsp",
                                     "fastrpc-adsp", "fastrpc-gdsp")]
+
+# The devicetree node holding the board name, used to resolve the DSP firmware
+# configuration and to set MACHINE_NAME.
+DEVICETREE_MODEL = "/sys/firmware/devicetree/base/model"
+
+# A synthetic board name, so a run on a real Qualcomm host resolves what the
+# test asked for rather than what that board happens to be.
+FAKE_MACHINE = "Synthetic Test Board"
 
 # Host sockets the socket-backed classes look for. Keyed by class so a test can
 # present or withhold each one; withheld means the server is not running. These
@@ -240,7 +249,7 @@ ALL_NODES_STAT = fake_stat_all(ALL_NODES_GID)
 
 
 def run_generator(extra_argv, fake_nodes=FAKE_NODES, node_gids=None,
-                  sockets=()):
+                  sockets=(), devicetree=None, conffiles=None, symlinks=None):
     """Run main() with synthetic device discovery into a fresh argv.
 
     find_devicenodes is replaced with controlled node lists and the direct
@@ -255,6 +264,19 @@ def run_generator(extra_argv, fake_nodes=FAKE_NODES, node_gids=None,
     socket patterns are served from that list rather than stubbed out, so
     find_sockets() runs its real pattern-ordering and fallback logic against a
     controlled host layout.
+
+    devicetree is the board name the host's devicetree model node holds; the
+    default None presents a host with no model node at all. The fake node is
+    read back NUL terminated, as the real one is.
+
+    conffiles maps a hexagon-dsp configuration path to its contents, which is
+    what the firmware directory is resolved from: the directories holding those
+    paths are the conf.d this host appears to have, and nothing else is. The
+    default None presents an image carrying no configuration at all.
+
+    symlinks maps a path under /usr/lib/dsp to the real path it resolves to,
+    standing in for what the rpcd services leave there. Paths not listed
+    resolve to themselves, as a real file does.
 
     Returns main()'s exit code.
     """
@@ -273,19 +295,86 @@ def run_generator(extra_argv, fake_nodes=FAKE_NODES, node_gids=None,
                       for group in groups for pattern in group}
 
     def fake_glob(pattern, *args, **kwargs):
-        if pattern == "/sys/firmware/devicetree/base/model":
-            return []
+        if pattern == DEVICETREE_MODEL:
+            return [DEVICETREE_MODEL] if devicetree is not None else []
         # Serve the socket patterns from the presented set, so find_sockets()
         # runs its real pattern-ordering/fallback logic against a controlled
         # host layout instead of being stubbed out.
         if pattern in socketpatterns:
             return [path for path in socketset if path_matches(pattern, path)]
+        # The hexagon-dsp conf.d listings come from the presented
+        # configuration, so the real /usr/share of a Qualcomm host cannot
+        # decide what a test resolves.
+        if pattern.startswith(tuple(gen.DSP_CONF_DIRS)):
+            return sorted(path for path in (conffiles or {})
+                          if path_matches(pattern, path))
+        if pattern == gen.DSP_SYMLINK_GLOB:
+            return sorted(symlinks or ())
         return real_glob(pattern, *args, **kwargs)
+
+    real_open = open
+
+    def fake_open(path, *args, **kwargs):
+        # The generator reads the model node directly; serve the presented
+        # board name and leave every other open (the spec files it writes)
+        # alone. A run presenting no board name reports the node absent, as a
+        # host with no devicetree does.
+        if path == DEVICETREE_MODEL and devicetree is None:
+            raise FileNotFoundError(2, "No such file or directory", path)
+        if path == DEVICETREE_MODEL:
+            return io.StringIO(devicetree + "\u0000")
+        # The hexagon-dsp configuration the firmware directory is resolved
+        # from, served from the presented set.
+        if path in (conffiles or {}):
+            return io.StringIO(conffiles[path])
+        if str(path).startswith(tuple(gen.DSP_CONF_DIRS)):
+            raise FileNotFoundError(2, "No such file or directory", path)
+        return real_open(path, *args, **kwargs)
+
+    # Bound before patching: gen.os is the real os module, so the patches
+    # below replace os.path.isdir and friends process-wide and a fallback
+    # calling them by name would recurse into itself.
+    real_isdir = os.path.isdir
+    real_realpath = os.path.realpath
+    real_exists = os.path.exists
+
+    def fake_isdir(path):
+        # The conf.d a host appears to have is the set of directories holding
+        # the presented configuration, and the firmware directories are the
+        # ones the presented symlinks resolve into.
+        path = str(path)
+        if path in gen.DSP_CONF_DIRS:
+            return any(str(Path(conf).parent) == path
+                       for conf in (conffiles or {}))
+        if path.startswith("/usr/share/") or path.startswith(gen.DSP_ARCH_DIR):
+            return path in {str(Path(t).parent.parent)
+                            for t in (symlinks or {}).values()}
+        return real_isdir(path)
+
+    def fake_realpath(path, *args, **kwargs):
+        if str(path) in (symlinks or {}):
+            return (symlinks or {})[str(path)]
+        return real_realpath(path, *args, **kwargs)
+
+    def fake_exists(path):
+        path = str(path)
+        if path.startswith("/usr/share/") or path.startswith("/usr/lib/dsp"):
+            return (path in (symlinks or {})
+                    or path in (symlinks or {}).values())
+        # The fastrpc nodes the ARCH_VER query probes are presented by
+        # fake_nodes, not by the real /dev of the machine running the tests.
+        if path.startswith("/dev/"):
+            return path in {n for nodes in fake_nodes.values() for n in nodes}
+        return real_exists(path)
 
     with mock.patch.object(gen, "find_devicenodes", fake_find), \
             mock.patch.object(gen.glob, "glob", fake_glob), \
             mock.patch.object(gen.os, "stat",
                               fake_stat(node_gids or {}, fake_nodes, socketset)), \
+            mock.patch.object(gen.os.path, "isdir", fake_isdir), \
+            mock.patch.object(gen.os.path, "realpath", fake_realpath), \
+            mock.patch.object(gen.os.path, "exists", fake_exists), \
+            mock.patch("builtins.open", fake_open), \
             mock.patch.object(sys, "argv", ["qualcomm-cdi-generator.py"] + extra_argv):
         # main() calls setup_logging(), which would print the generator's log
         # lines to the test console; keep the suite output clean by muting it.
