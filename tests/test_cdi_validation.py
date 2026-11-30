@@ -405,18 +405,38 @@ class StructuralTests(unittest.TestCase):
         spec = gen.build_cdi_spec("gpu", [], [])
         self.assertNotIn("hooks", spec.get("containerEdits", {}))
 
-    def test_additional_gids_emitted(self):
-        spec = gen.build_cdi_spec("v4l2", [], [], [44])
-        self.assertEqual(spec.get("containerEdits", {})["additionalGids"], [44])
+    def test_additional_gids_emitted_on_the_device(self):
+        # The grant is on the device that hands over the node, so asking for
+        # that device is what joins the group owning it.
+        devices = gen.generate_devicenodes_cdi(
+            "video", ["/dev/video0"], gidmap={"/dev/video0": 44})
+        for device in devices:
+            self.assertEqual(device["containerEdits"]["additionalGids"], [44],
+                             device["name"])
 
     def test_additional_gids_omitted_when_empty(self):
         # An empty list must not leave a bare "additionalGids": [] behind.
-        for gids in (None, []):
-            spec = gen.build_cdi_spec("gpu", [], [], gids)
-            self.assertNotIn("additionalGids", spec.get("containerEdits", {}))
+        for gidmap in (None, {}):
+            devices = gen.generate_devicenodes_cdi(
+                "video", ["/dev/video0"], gidmap=gidmap)
+            for device in devices:
+                self.assertNotIn("additionalGids", device["containerEdits"],
+                                 repr(gidmap))
+
+    def test_no_spec_level_additional_gids_are_emitted(self):
+        # The spec level applies to every device in the file, so a grant there
+        # would put a container into groups it was handed no path for. The
+        # groups are on the devices and the spec itself grants nothing.
+        self.assertNotIn(
+            "additionalGids",
+            gen.build_cdi_spec(
+                "v4l2",
+                gen.generate_devicenodes_cdi("video", ["/dev/video0"],
+                                             gidmap={"/dev/video0": 44}),
+                []).get("containerEdits", {}))
 
     def test_additional_gids_are_the_groups_that_were_read(self):
-        # The supplementary groups are the ones read off the class's paths, a
+        # The supplementary groups are the ones read off the device's paths, a
         # single gid or a list of them alike, and nothing is granted beside.
         self.assertEqual(gen.node_additional_gids([44]), [44])
         self.assertEqual(gen.node_additional_gids(44), [44])
@@ -489,10 +509,11 @@ class StructuralTests(unittest.TestCase):
         with mock.patch.object(gen.os, "stat", fake_stat(gids)):
             self.assertEqual(gen.node_gid_map("v4l2", nodes), gids)
 
-    def test_additional_gids_grants_every_group_of_a_mixed_class(self):
-        # additionalGids is a spec-level array while the gid is per node, so a
-        # class spanning several groups must grant all of them. Granting only
-        # the most common one leaves the differing nodes unopenable.
+    def test_additional_gids_grants_every_group_of_a_mixed_device(self):
+        # additionalGids is an array while the gid is per node, so a device
+        # handing over nodes in several groups must grant all of them.
+        # Granting only the most common one leaves the differing nodes
+        # unopenable.
         self.assertEqual(gen.node_additional_gids([44, 1002, 44]),
                          [44, 1002])
         # Order is stable and a root gid is still dropped from the set.
@@ -501,19 +522,19 @@ class StructuralTests(unittest.TestCase):
 
     def test_additional_gids_drops_root(self):
         # The runtime skips a 0 gid, so emitting it would be a no-op entry.
-        # A class can end up empty that way, nothing being granted on top of
+        # A device can end up empty that way, nothing being granted on top of
         # what its paths are owned by.
         self.assertEqual(gen.node_additional_gids(0), [])
         self.assertEqual(gen.node_additional_gids([0]), [])
 
     def test_nothing_is_granted_beyond_the_groups_read(self):
-        # A spec names the groups owning the paths the class hands over and no
+        # A device names the groups owning the paths it hands over and no
         # group picked for the container. It is also what makes --gid a
         # replacement rather than an addition.
         self.assertEqual(gen.node_additional_gids([4242]), [4242])
 
     def test_no_group_is_invented_for_any_class(self):
-        # There is no per-class fallback of any kind: what a spec grants is
+        # There is no per-class fallback of any kind: what a device grants is
         # what was read off the host paths, so a class whose paths named no
         # group grants nothing and the container joins nothing for it. This
         # holds for every class alike -- none of them has a group of its own
@@ -628,23 +649,22 @@ class StructuralTests(unittest.TestCase):
         # class, whatever it hands over.
         mounts = [{"hostPath": "/x", "containerPath": "/x", "options": ["ro", "bind"]}]
         for cdiclass in list(gen.KNOWN_CLASSES) + ["brandnew"]:
-            spec = gen.build_cdi_spec(cdiclass, [], mounts, [999])
+            spec = gen.build_cdi_spec(cdiclass, [], mounts)
             self.assertNotIn("env", spec["containerEdits"], cdiclass)
 
     def test_container_edits_omitted_when_there_is_nothing_to_say(self):
-        # A class that mounts nothing, sets nothing and grants no group leaves
-        # the whole map out rather than carrying an empty one.
+        # A class that mounts nothing leaves the whole map out rather than
+        # carrying an empty one.
         spec = gen.build_cdi_spec("gpu", [], [])
         self.assertNotIn("containerEdits", spec)
 
-    def test_the_container_edits_are_in_struct_order(self):
-        # The order the ContainerEdits struct declares the fields in, so the
-        # field a reader is after is where the struct says rather than wherever
-        # it happened to be added.
+    def test_the_spec_level_edits_carry_the_mounts_alone(self):
+        # Only what belongs to every device of the class: the DSP firmware the
+        # fastrpc classes mount by fixed path. Everything a single device hands
+        # over rides on that device instead.
         mounts = [{"hostPath": "/x", "containerPath": "/x", "options": ["ro", "bind"]}]
-        spec = gen.build_cdi_spec("fastrpc-cdsp", [], mounts, [999])
-        self.assertEqual(list(spec.get("containerEdits", {})),
-                         ["additionalGids", "mounts"])
+        spec = gen.build_cdi_spec("fastrpc-cdsp", [], mounts)
+        self.assertEqual(list(spec.get("containerEdits", {})), ["mounts"])
 
     def test_is_generated_cdi_recognises_this_tool_s_own_file(self):
         with tempfile.TemporaryDirectory() as d:
@@ -992,6 +1012,12 @@ class StructuralTests(unittest.TestCase):
     def _spec(self, destdir, filename):
         return json.loads((Path(destdir) / "run" / "cdi" / filename).read_text())
 
+    def _device_gids(self, spec):
+        """Map every device of a spec to the groups it grants."""
+        return {device["name"]:
+                device["containerEdits"].get("additionalGids", [])
+                for device in spec["devices"]}
+
     def test_no_hook_script_is_written(self):
         # The run writes specs and nothing else. Writing to /bin fails outright
         # on a target whose platform filesystem is read-only, which left the
@@ -1015,7 +1041,7 @@ class StructuralTests(unittest.TestCase):
                 self.assertNotIn("vendorhook", json.dumps(spec), filename)
 
     def test_generated_files_carry_additional_gids(self):
-        # Each class grants the groups owning its own nodes, so the container
+        # Each device grants the groups owning its own nodes, so the container
         # can reach what it is given without any host-side permission change,
         # and grants nothing else. The numbers are the board's: a target under
         # another image numbers these groups differently and the spec follows
@@ -1036,37 +1062,80 @@ class StructuralTests(unittest.TestCase):
                                       ("fastrpc-adsp", [999]),
                                       ("fastrpc-gdsp", [999])):
                 filename = SPEC_FILES[cdiclass]
-                spec = self._spec(d, filename)
-                self.assertEqual(spec["containerEdits"]["additionalGids"],
-                                 granted, filename)
+                granting = self._device_gids(self._spec(d, filename))
+                self.assertTrue(granting, filename)
+                # One group per class on this host, so every device of the
+                # class grants it -- and no device is left granting nothing.
+                for name, gids in granting.items():
+                    self.assertEqual(gids, granted,
+                                     "%s: %s" % (filename, name))
+
+    def test_a_device_grants_only_the_groups_of_its_own_nodes(self):
+        # The GPU class spans two groups here: the render node is in 'render'
+        # and the card node in 'video'. A container asking for 'renderD128'
+        # joins the group owning that node and not the other, which a grant on
+        # the spec would have given it whatever it asked for. The catch-alls
+        # hand over both nodes and so grant both groups.
+        with tempfile.TemporaryDirectory() as d:
+            nodegids = {"/dev/dri/renderD128": 993, "/dev/dri/card0": 44,
+                        "/dev/kgsl-3d0": 993}
+            self.assertEqual(run_generator(["-d", d], node_gids=nodegids), 0)
+            granting = self._device_gids(self._spec(d, SPEC_FILES["gpu"]))
+            self.assertEqual(granting["renderD128"], [993])
+            self.assertEqual(granting["card0"], [44])
+            self.assertEqual(granting["kgsl-3d0"], [993])
+            self.assertEqual(granting["render:all"], [993])
+            self.assertEqual(granting["gpu:all"], [44, 993])
 
     def test_a_host_whose_nodes_name_no_group(self):
         # Nodes that could not be stat()ed name no group, and nothing stands
-        # in for one: the spec grants none rather than a number picked for the
-        # container.
+        # in for one: no device grants one rather than a number being picked
+        # for the container, and the spec itself grants nothing either.
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(run_generator(["-d", d]), 0)
             spec = self._spec(d, SPEC_FILES["v4l2"])
             self.assertNotIn("additionalGids", spec.get("containerEdits", {}))
+            for device in spec["devices"]:
+                self.assertNotIn("additionalGids", device["containerEdits"],
+                                 device["name"])
+
+    def test_no_spec_grants_a_group_at_the_spec_level(self):
+        # The spec level applies to every device in the file, so a grant there
+        # would put a container into groups it was handed no path for. Every
+        # group is on the device whose paths it owns.
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(
+                run_generator(["-d", d], node_gids=ALL_NODES_STAT,
+                              sockets=FAKE_SOCKETS.values()), 0)
+            for path in sorted((Path(d) / "run" / "cdi").glob("*.json")):
+                spec = json.loads(path.read_text())
+                self.assertNotIn("additionalGids",
+                                 spec.get("containerEdits", {}), path.name)
 
     def test_gid_override_reaches_additional_gids(self):
-        # --gid is what names a group for a path that has none of its own.
+        # --gid is what names a group for a path that has none of its own, and
+        # it reaches every device since it replaces the group of every path.
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(run_generator(["-d", d, "--gid", "1234"]), 0)
             for cdiclass in ("gpu", "v4l2", "dmaheap"):
-                spec = self._spec(d, SPEC_FILES[cdiclass])
-                self.assertEqual(spec["containerEdits"]["additionalGids"],
-                                 [1234], cdiclass)
+                granting = self._device_gids(
+                    self._spec(d, SPEC_FILES[cdiclass]))
+                self.assertTrue(granting, cdiclass)
+                for name, gids in granting.items():
+                    self.assertEqual(gids, [1234],
+                                     "%s: %s" % (cdiclass, name))
 
     def test_gid_override_beats_host_node_group(self):
         # It replaces the group read from every path rather than adding to it,
-        # so the spec grants exactly the one group asked for.
+        # so every device grants exactly the one group asked for.
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(
                 run_generator(["-d", d, "--gid", "1234"],
                               node_gids=ALL_NODES_STAT), 0)
-            spec = self._spec(d, SPEC_FILES["gpu"])
-            self.assertEqual(spec["containerEdits"]["additionalGids"], [1234])
+            granting = self._device_gids(self._spec(d, SPEC_FILES["gpu"]))
+            self.assertTrue(granting)
+            for name, gids in granting.items():
+                self.assertEqual(gids, [1234], name)
 
 
 @unittest.skipIf(CDI_TOOL is None,
@@ -1099,8 +1168,14 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(rc, 0, "cdi validate reported errors:\n%s" % out)
 
     def test_gpu_spec_validates(self):
+        # The nodes span two groups, so the per-node devices each grant one and
+        # the catch-all grants both: a device-level containerEdits.additionalGids
+        # the schema has to accept.
         nodes = ["/dev/dri/renderD128", "/dev/dri/renderD129"]
-        devices = gen.generate_devicenodes_cdi("renderD", nodes)
+        devices = gen.generate_devicenodes_cdi(
+            "renderD", nodes, gidmap={nodes[0]: 110, nodes[1]: 44})
+        self.assertTrue(
+            all("additionalGids" in d["containerEdits"] for d in devices))
         spec = gen.build_cdi_spec("gpu", devices, [])
         with tempfile.TemporaryDirectory() as d:
             self._write_spec(d, "gpu", spec)
@@ -1108,36 +1183,59 @@ class ValidationTests(unittest.TestCase):
 
     def test_v4l2_spec_validates(self):
         nodes = ["/dev/video%d" % i for i in range(5)]
+        devices = gen.generate_devicenodes_cdi(
+            "video", nodes, gidmap={node: 44 for node in nodes})
+        spec = gen.build_cdi_spec("v4l2", devices, [])
+        with tempfile.TemporaryDirectory() as d:
+            self._write_spec(d, "v4l2", spec)
+            self._assert_valid(d)
+
+    def test_spec_without_any_group_validates(self):
+        # A host whose nodes named no group emits no additionalGids and no gid
+        # on the entries, which has to validate just as well.
+        nodes = ["/dev/video%d" % i for i in range(5)]
         devices = gen.generate_devicenodes_cdi("video", nodes)
+        for device in devices:
+            self.assertNotIn("additionalGids", device["containerEdits"])
         spec = gen.build_cdi_spec("v4l2", devices, [])
         with tempfile.TemporaryDirectory() as d:
             self._write_spec(d, "v4l2", spec)
             self._assert_valid(d)
 
     def test_dmaheap_spec_validates(self):
-        devices = gen.generate_devicenodes_cdi("dmaheap-system", ["/dev/dma_heap/system"])
+        devices = gen.generate_devicenodes_cdi(
+            "dmaheap-system", ["/dev/dma_heap/system"],
+            gidmap={"/dev/dma_heap/system": 1000})
         spec = gen.build_cdi_spec("dmaheap", devices, [])
         with tempfile.TemporaryDirectory() as d:
             self._write_spec(d, "dmaheap", spec)
             self._assert_valid(d)
 
     def test_fastrpc_spec_with_mounts_validates(self):
+        # The one class with a spec-level containerEdits: the firmware mounts
+        # belong to every device, while the groups are on the devices.
         nodes = ["/dev/fastrpc-cdsp", "/dev/fastrpc-cdsp-secure"]
-        devices = gen.generate_devicenodes_cdi("fastrpc-cdsp", nodes)
+        devices = gen.generate_devicenodes_cdi(
+            "fastrpc-cdsp", nodes, gidmap={node: 999 for node in nodes})
         mounts = [{"hostPath": "/usr/share/foo/bar/1.0/aarch64/dsp/",
                    "containerPath": "/usr/share/foo/bar/1.0/aarch64/dsp/",
                    "options": ["nosuid", "ro", "bind"]}]
         spec = gen.build_cdi_spec("fastrpc-cdsp", devices, mounts)
+        self.assertEqual(list(spec["containerEdits"]), ["mounts"])
         with tempfile.TemporaryDirectory() as d:
             self._write_spec(d, "fastrpc-cdsp", spec)
             self._assert_valid(d)
 
     def test_socket_spec_with_device_level_env_validates(self):
-        # The variables ride on the devices rather than on the spec, so it is
-        # a device-level containerEdits.env the schema has to accept.
+        # The variables and the groups ride on the devices rather than on the
+        # spec, so it is a device-level containerEdits.env and
+        # containerEdits.additionalGids the schema has to accept.
+        sockets = ["/run/user/1000/wayland-0", "/run/user/1001/wayland-0"]
         devices = gen.generate_sockets_cdi(
-            "display", ["/run/user/1000/wayland-0", "/run/user/1001/wayland-0"])
+            "display", sockets, {sockets[0]: 1000, sockets[1]: 1001})
         self.assertTrue(all("env" in d["containerEdits"] for d in devices))
+        self.assertTrue(
+            all("additionalGids" in d["containerEdits"] for d in devices))
         spec = gen.build_cdi_spec("display", devices, [])
         with tempfile.TemporaryDirectory() as d:
             self._write_spec(d, "display", spec)
@@ -1516,8 +1614,10 @@ class SocketClassTests(unittest.TestCase):
         self.assertNotIn("camera", gen.SOCKET_PER_MOUNT_CLASSES)
 
     def test_a_socket_group_reaches_additional_gids(self):
-        # A socket is mounted with the host's permissions on it, so the
-        # container joins the group owning it, exactly as for a device node.
+        # A socket is mounted with the host's permissions on it and a mount
+        # carries no gid or mode of its own the way a deviceNodes entry does,
+        # so joining the group owning it is the only way in -- and the grant is
+        # on the device that mounts it, as for a device node.
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(
                 run_generator(["-d", d], sockets=FAKE_SOCKETS.values(),
@@ -1526,10 +1626,45 @@ class SocketClassTests(unittest.TestCase):
                                          FAKE_SOCKETS["camera"]: 1002}), 0)
             for cdiclass, granted in (("audio", [29]), ("display", [1000]),
                                       ("camera", [1002])):
-                spec = self._spec(d, SPEC_FILES[cdiclass])
-                self.assertEqual(
-                    spec["containerEdits"]["additionalGids"], granted,
-                    cdiclass)
+                granting = {device["name"]:
+                            device["containerEdits"].get("additionalGids", [])
+                            for device in
+                            self._spec(d, SPEC_FILES[cdiclass])["devices"]}
+                self.assertTrue(granting, cdiclass)
+                # One socket per class on this host, so every device of the
+                # class hands it over and grants its group.
+                for name, gids in granting.items():
+                    self.assertEqual(gids, granted,
+                                     "%s: %s" % (cdiclass, name))
+
+    def test_a_socket_device_grants_only_its_own_session_group(self):
+        # Two sessions in two groups: asking for 'display0' joins the group
+        # owning that session's socket and not the other's, which a grant on
+        # the spec would have given it whatever it asked for. ':all' hands over
+        # both sockets and so grants both.
+        sockets = ["/run/user/1000/wayland-0", "/run/user/1001/wayland-0"]
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(
+                run_generator(["-d", d, "-C", "display"], sockets=sockets,
+                              node_gids={sockets[0]: 1000,
+                                         sockets[1]: 1001}), 0)
+            granting = {device["name"]:
+                        device["containerEdits"].get("additionalGids", [])
+                        for device in
+                        self._spec(d, SPEC_FILES["display"])["devices"]}
+            self.assertEqual(granting["display0"], [1000])
+            self.assertEqual(granting["display1"], [1001])
+            self.assertEqual(granting["display:all"], [1000, 1001])
+
+    def test_a_socket_that_named_no_group_grants_none(self):
+        # Nothing stands in for a group that could not be read off the socket.
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(
+                run_generator(["-d", d, "-C", "display"],
+                              sockets=[FAKE_SOCKETS["display"]]), 0)
+            for device in self._spec(d, SPEC_FILES["display"])["devices"]:
+                self.assertNotIn("additionalGids", device["containerEdits"],
+                                 device["name"])
 
     def test_no_generated_spec_mounts_under_run_user(self):
         # The host uid must not appear inside the container, under any class.
@@ -1767,12 +1902,16 @@ class SocketEnvTests(unittest.TestCase):
                 self.assertEqual(named[cdiclass + ":all"],
                                  ["XDG_RUNTIME_DIR=/run"])
 
-    def test_the_env_comes_before_the_mounts_on_a_device(self):
-        # The order the ContainerEdits struct declares the fields in, the same
-        # one build_cdi_spec() follows at the spec level.
-        for device in gen.generate_sockets_cdi("audio", ["/run/pulse/native"]):
+    def test_the_container_edits_of_a_socket_device_are_in_struct_order(self):
+        # env, mounts, additionalGids -- the order the ContainerEdits struct
+        # declares the fields in, so the field a reader is after is where the
+        # struct says rather than wherever it happened to be added.
+        for device in gen.generate_sockets_cdi(
+                "audio", ["/run/pulse/native"],
+                {"/run/pulse/native": 29}):
             self.assertEqual(list(device["containerEdits"]),
-                             ["env", "mounts"], device["name"])
+                             ["env", "mounts", "additionalGids"],
+                             device["name"])
 
 class DspArchQueryTests(unittest.TestCase):
     """Tests for the architecture the DSP itself reports."""
@@ -2274,3 +2413,153 @@ class DspFirmwareSpecTests(unittest.TestCase):
                                    / SPEC_FILES[cdiclass]).read_text())
                 self.assertNotIn("mounts", spec.get("containerEdits", {}),
                                  cdiclass)
+
+
+class NodeEntryTests(unittest.TestCase):
+    """Tests for the gid and mode a deviceNodes entry carries."""
+
+    def test_device_nodes_carry_the_path_gid_and_mode(self):
+        # A node entry names the path, the group that owns the node and the
+        # mode to create it with, and nothing else: the runtime fills in the
+        # type and major/minor from the host node it resolves.
+        devices = gen.generate_devicenodes_cdi(
+            "video", ["/dev/video0", "/dev/video1"],
+            gidmap={"/dev/video0": 44, "/dev/video1": 1002})
+        named = {d["name"]: d["containerEdits"]["deviceNodes"]
+                 for d in devices}
+        self.assertEqual(named["video0"],
+                         [{"path": "/dev/video0", "gid": 44,
+                           "fileMode": gen.DEVICE_NODE_FILE_MODE}])
+        # The gid is per node, so a class spanning two groups names both.
+        self.assertEqual(named["video1"],
+                         [{"path": "/dev/video1", "gid": 1002,
+                           "fileMode": gen.DEVICE_NODE_FILE_MODE}])
+
+    def test_the_catchall_carries_the_same_entries(self):
+        devices = gen.generate_devicenodes_cdi(
+            "video", ["/dev/video0"], gidmap={"/dev/video0": 44})
+        named = {d["name"]: d["containerEdits"]["deviceNodes"]
+                 for d in devices}
+        self.assertEqual(named["video:all"], named["video0"])
+
+    def test_the_file_mode_is_group_readable_and_writable(self):
+        # The group bits are the point: the container user opens the node as a
+        # member of the group named next to it, so a mode without them would
+        # hand it a node it still could not open. Nothing for others.
+        self.assertEqual(gen.DEVICE_NODE_FILE_MODE, 0o660)
+        self.assertEqual(gen.DEVICE_NODE_FILE_MODE & 0o060, 0o060)
+        self.assertEqual(gen.DEVICE_NODE_FILE_MODE & 0o007, 0)
+
+    def test_the_file_mode_is_emitted_as_a_decimal(self):
+        # JSON has no octal literal and the runtimes parse these as strict
+        # JSON, so the mode is the decimal number a mode really is.
+        spec = gen.build_cdi_spec(
+            "v4l2",
+            gen.generate_devicenodes_cdi("video", ["/dev/video0"],
+                                         gidmap={"/dev/video0": 44}),
+            [])
+        text = json.dumps(spec)
+        self.assertIn('"fileMode": 432', json.dumps(spec, indent=2))
+        self.assertNotIn("0660", text)
+
+    def test_a_node_without_a_resolved_gid_carries_no_gid(self):
+        # Nothing stands in for a group that could not be read; the node keeps
+        # the mode and names no group.
+        devices = gen.generate_devicenodes_cdi("video", ["/dev/video0"])
+        entries = [n for d in devices
+                   for n in d["containerEdits"]["deviceNodes"]]
+        self.assertTrue(entries)
+        for entry in entries:
+            self.assertEqual(list(entry), ["path", "fileMode"])
+
+    def test_no_node_entry_names_a_uid(self):
+        # The group is what access is expressed through; naming an owner would
+        # hand the node to a user the spec has no business choosing.
+        devices = gen.generate_devicenodes_cdi(
+            "video", ["/dev/video0"], gidmap={"/dev/video0": 44})
+        for d in devices:
+            for entry in d["containerEdits"]["deviceNodes"]:
+                self.assertNotIn("uid", entry)
+
+    def test_node_entries_are_not_aliased(self):
+        # Each emitted node needs its own dict; a shared one would let a later
+        # mutation leak across every device in the spec.
+        devices = gen.generate_devicenodes_cdi(
+            "video", ["/dev/video0", "/dev/video1"])
+        emitted = [n for d in devices
+                   for n in d["containerEdits"]["deviceNodes"]]
+        self.assertEqual(len({id(n) for n in emitted}), len(emitted))
+
+    def test_the_entry_gid_is_the_one_the_device_grants(self):
+        # The gid on a node and the groups its device grants are the same
+        # groups, so the container joins exactly the groups of the nodes it is
+        # handed -- on every device, the per-node ones and the catch-all alike.
+        gidmap = {"/dev/video0": 44, "/dev/video1": 1002}
+        devices = gen.generate_devicenodes_cdi("video",
+                                               sorted(gidmap), gidmap=gidmap)
+        self.assertEqual(sorted(d["name"] for d in devices),
+                         ["video0", "video1", "video:all"])
+        for device in devices:
+            edits = device["containerEdits"]
+            named = {entry["gid"] for entry in edits["deviceNodes"]}
+            self.assertEqual(named, set(edits["additionalGids"]),
+                             device["name"])
+
+    def test_the_container_edits_of_a_node_device_are_in_struct_order(self):
+        # deviceNodes before additionalGids, the order the ContainerEdits
+        # struct declares the fields in.
+        for device in gen.generate_devicenodes_cdi(
+                "video", ["/dev/video0"], gidmap={"/dev/video0": 44}):
+            self.assertEqual(list(device["containerEdits"]),
+                             ["deviceNodes", "additionalGids"],
+                             device["name"])
+
+    def test_the_generated_files_carry_the_host_node_gid(self):
+        with tempfile.TemporaryDirectory() as d:
+            nodegids = {"/dev/video0": 44, "/dev/video1": 44,
+                        "/dev/dri/renderD128": 110, "/dev/dri/card0": 44,
+                        "/dev/kgsl-3d0": 110,
+                        "/dev/dma_heap/system": 1000}
+            self.assertEqual(run_generator(["-d", d], node_gids=nodegids), 0)
+            gpu = json.loads((Path(d) / "run" / "cdi"
+                              / SPEC_FILES["gpu"]).read_text())
+            named = {e["path"]: e for dev in gpu["devices"]
+                     for e in dev["containerEdits"]["deviceNodes"]}
+            self.assertEqual(named["/dev/dri/renderD128"]["gid"], 110)
+            self.assertEqual(named["/dev/dri/card0"]["gid"], 44)
+            for entry in named.values():
+                self.assertEqual(entry["fileMode"],
+                                 gen.DEVICE_NODE_FILE_MODE)
+
+    def test_the_gid_override_reaches_the_node_entries(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(
+                run_generator(["-d", d, "--gid", "1234"],
+                              node_gids=ALL_NODES_STAT), 0)
+            for filename in NODE_SPEC_FILES:
+                spec = json.loads((Path(d) / "run" / "cdi"
+                                   / filename).read_text())
+                for dev in spec["devices"]:
+                    for entry in dev["containerEdits"]["deviceNodes"]:
+                        self.assertEqual(entry["gid"], 1234, filename)
+
+    def test_a_root_owned_node_carries_no_gid_in_the_file(self):
+        # Reachable only by a container running as root; --gid is what names a
+        # group for such a path.
+        with tempfile.TemporaryDirectory() as d:
+            nodegids = {node: 0 for nodes in FAKE_NODES.values()
+                        for node in nodes}
+            self.assertEqual(run_generator(["-d", d], node_gids=nodegids), 0)
+            spec = json.loads((Path(d) / "run" / "cdi"
+                               / SPEC_FILES["v4l2"]).read_text())
+            self.assertNotIn("additionalGids", spec.get("containerEdits", {}))
+            self.assertTrue(spec["devices"])
+            for dev in spec["devices"]:
+                # No group on the device either: a root-owned node has none to
+                # grant, so nothing stands in for one at either level.
+                self.assertNotIn("additionalGids", dev["containerEdits"],
+                                 dev["name"])
+                for entry in dev["containerEdits"]["deviceNodes"]:
+                    self.assertNotIn("gid", entry)
+                    self.assertEqual(entry["fileMode"],
+                                     gen.DEVICE_NODE_FILE_MODE)

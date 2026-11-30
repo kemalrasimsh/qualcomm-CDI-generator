@@ -386,6 +386,23 @@ DSP_SYMLINK_GLOB = '/usr/lib/dsp/*/*'
 DSP_SHELL_MOUNT_OPTIONS = ("nosuid", "rw", "bind")
 DSP_LIBRARY_MOUNT_OPTIONS = ("nosuid", "ro", "bind")
 
+# Mode for the device node the runtime creates inside the container, carried on
+# every deviceNodes entry. 0660 is rw for the owner and rw for the group, which
+# with the gid named on the same entry is what lets the container user open the
+# node: it reaches the device as a member of the group owning it (see
+# generate_devicenodes_cdi() and node_additional_gids()), and a mode that left
+# the group bits off would hand it a node it still could not open.
+#
+# Nothing is granted to others, so the node is no more reachable inside the
+# container than the group it belongs to allows, and nothing on the host is
+# touched either way -- this is the mode of the node the runtime creates in the
+# container, not of the host node it was resolved from.
+#
+# JSON has no octal literal and the runtimes parse these files as strict JSON,
+# so 0o660 is serialised as the decimal 432 that a mode really is. '0660' in
+# the file would not parse at all.
+DEVICE_NODE_FILE_MODE = 0o660
+
 # DSP firmware files mounted individually into DSP_FIRMWARE_CONTAINER_DIR, as
 # globs relative to a host DSP firmware directory, per device class. Their
 # sub-path is preserved, so cdsp/fastrpc_shell_unsigned_3 lands on
@@ -594,7 +611,8 @@ def node_gid_map(cdiclass: str, nodes: list[str] | None = None,
     a single board: a target may expose /dev/video0 in 'video' while a node
     alongside it belongs to a vendor group. Collapsing those to one gid would
     leave every node outside the winning group unopenable, so each node keeps
-    its own and build_cdi_spec() grants the union (see node_additional_gids).
+    its own, and each device grants the groups of the paths it actually hands
+    over (see node_additional_gids()).
 
     That read is the only thing a gid comes from. A node that could not be
     stat()ed -- one that disappeared between the glob and the stat -- is left
@@ -642,32 +660,40 @@ def node_gid_map(cdiclass: str, nodes: list[str] | None = None,
     return gidmap
 
 def node_additional_gids(gids: int | list[int] | None = None) -> list[int]:
-    """Return the additionalGids to grant for one device class.
+    """Return the additionalGids to grant for the paths of one device.
 
-    The host resources a class passes through are group accessible rather than
+    The host resources a spec passes through are group accessible rather than
     world accessible -- a sound server's socket is mounted with the host's
     permissions on it, and a device node the runtime bind-mounts instead of
     re-creating keeps the host's group too. Adding those gids to the container's
     supplementary groups makes them reachable without relaxing a mode on either
     side, which is the whole of what the spec says about access.
 
-    Every group found on the class's paths is granted, not just one:
-    additionalGids is a spec-level array, so a class whose paths span several
-    groups needs all of them. Granting only the most common one would leave the
-    rest unreachable for exactly the paths that differ.
+    This is per device and not per spec. CDI puts additionalGids on any
+    containerEdits, the spec's own or a single device's, and the device is where
+    it belongs: a container asking for one node is put into the group owning
+    that node and into no other. Granting the class's whole union at the spec
+    level would put every container into every group the class spans whatever
+    it asked for, so a request for /dev/video0 in 'video' would also join the
+    vendor group of the node beside it -- groups the container was handed no
+    path for, since the spec level applies to every device in the file.
 
-    Nothing is granted beyond those groups. A spec names what owns the paths
-    the class hands over, so the container is put into the groups it needs to
-    reach them and into no group picked for it -- which is also what makes
-    --gid a replacement rather than an addition, the gids it names standing
-    alone.
+    Every group found on the device's own paths is granted, not just one: a
+    device handing over several paths -- a '<class>:all', a class-wide
+    catch-all -- needs all of their groups, and granting only the most common
+    one would leave the rest unopenable for exactly the paths that differ.
 
-    A class whose paths named no group at all therefore grants nothing: the
+    Nothing is granted beyond those groups. A device names what owns the paths
+    it hands over, so the container is put into the groups it needs to reach
+    them and into no group picked for it -- which is also what makes --gid a
+    replacement rather than an addition, the gids it names standing alone.
+
+    A device whose paths named no group at all therefore grants nothing: the
     gids are what node_gid_map() read off the host and there is nothing else
     for them to be.
 
     gid 0 is dropped: the runtime skips a 0 entry when it builds the OCI spec,
-    so emitting it would only add a no-op to every generated file.
+    so emitting it would only add a no-op to every device that named it.
     """
     if gids is None:
         gids = []
@@ -1373,18 +1399,30 @@ def runtime_dir_only(entries: list[str]) -> list[str]:
             if entry.partition("=")[0] == SOCKET_RUNTIME_DIR_VAR]
 
 def socket_container_edits(mounts: list[dict],
+                           gidmap: dict[str, int] | None = None,
                            namesockets: bool = True) -> dict:
     """Build the containerEdits of one socket-backed device.
 
-    The device mounts the sockets it was given and carries the variables naming
-    them, the two having to arrive together for a client to find anything: a
-    variable without its mount points at a path that is not there, and a mount
-    without its variable has to be named on the command line instead.
-    namesockets=False keeps only XDG_RUNTIME_DIR, which is what a device
-    handing over every socket at once carries (see runtime_dir_only()).
+    The device mounts the sockets it was given, carries the variables naming
+    them and grants the groups that own them.
 
-    env comes before mounts, the order the ContainerEdits struct declares them
-    in, and is left out entirely by a device whose sockets name no variable.
+    The variables and the mounts have to arrive together for a client to find
+    anything: a variable without its mount points at a path that is not there,
+    and a mount without its variable has to be named on the command line
+    instead. namesockets=False keeps only XDG_RUNTIME_DIR, which is what a
+    device handing over every socket at once carries (see runtime_dir_only()).
+
+    additionalGids is the group of each socket this device mounts, read off the
+    host socket by node_gid_map() and keyed on the host path the mount came
+    from. It is the whole of how these classes are reached: a socket is passed
+    through as a mount, and a mount carries no gid or mode of its own the way a
+    deviceNodes entry does, so the container opens the socket with the host's
+    permissions still on it and joining its group is the only way in.
+
+    The fields are emitted in ContainerEdits struct order -- env, mounts,
+    additionalGids -- and each is left out when it has nothing in it: a device
+    whose sockets name no variable carries no env, and one whose sockets named
+    no group grants nothing.
     """
     edits = {}
     env = merge_env_entries([socket_env_entries(mount["containerPath"])
@@ -1394,9 +1432,18 @@ def socket_container_edits(mounts: list[dict],
     if env:
         edits["env"] = env
     edits["mounts"] = list(mounts)
+    # The group of each socket mounted here, looked up by the host path the
+    # mount was built from: that is what node_gid_map() keyed its answer on,
+    # the container path being this generator's own naming (see
+    # generate_mounts_cdi()).
+    socketgids = node_additional_gids(
+        (gidmap or {}).get(mount["hostPath"]) for mount in mounts)
+    if socketgids:
+        edits["additionalGids"] = socketgids
     return edits
 
-def generate_sockets_cdi(nickname: str, sockets: list[str]) -> list[dict]:
+def generate_sockets_cdi(nickname: str, sockets: list[str],
+                         gidmap: dict[str, int] | None = None) -> list[dict]:
     """Build the CDI device entries for a socket-backed class.
 
     These classes pass through no device node: the resource is the socket, so
@@ -1416,12 +1463,18 @@ def generate_sockets_cdi(nickname: str, sockets: list[str]) -> list[dict]:
     socket_env_entries()). Nothing is set at the spec level, so no variable
     reaches a container that was not handed the socket it names.
 
-    '<nickname>:all' carries every mount but names no socket: the variables
-    each hold one value and would have to point at one of the sockets it hands
-    over while saying nothing of the rest, so it mounts them and leaves the
-    choice to whoever asked for all of them (see runtime_dir_only()).
-    XDG_RUNTIME_DIR it still carries, that being the directory they were all
-    mounted in rather than a choice between them.
+    Each device grants the groups of its own sockets too, read off the host
+    paths by node_gid_map() and the only way these classes are reached at all,
+    a mount carrying no permissions of its own (see socket_container_edits()).
+    A per-socket device therefore grants one group and not every group the
+    class spans.
+
+    '<nickname>:all' carries every mount, and with it every group, but names no
+    socket: the variables each hold one value and would have to point at one of
+    the sockets it hands over while saying nothing of the rest, so it mounts
+    them and leaves the choice to whoever asked for all of them (see
+    runtime_dir_only()). XDG_RUNTIME_DIR it still carries, that being the
+    directory they were all mounted in rather than a choice between them.
     """
     if not sockets:
         logging.debug("No sockets found for '%s'; no CDI entries generated",
@@ -1437,20 +1490,22 @@ def generate_sockets_cdi(nickname: str, sockets: list[str]) -> list[dict]:
             # after the class itself when it is the only socket there is.
             name = nickname if len(mounts) == 1 else nickname + str(index)
             device = {"name": name,
-                      "containerEdits": socket_container_edits([mount])}
+                      "containerEdits": socket_container_edits([mount], gidmap)}
             logging.debug("CDI socket entry: %s", device)
             devices.append(device)
     else:
         devices.append({"name": nickname,
-                        "containerEdits": socket_container_edits(mounts)})
+                        "containerEdits": socket_container_edits(mounts,
+                                                                 gidmap)})
     devices.append({"name": nickname + ":all",
                     "containerEdits": socket_container_edits(
-                        mounts, namesockets=False)})
+                        mounts, gidmap, namesockets=False)})
     return devices
 
 def generate_devicenodes_cdi(nickname: str, filesglob: list[str],
                              pernode: bool = True,
-                             catchall: bool = True) -> list[dict]:
+                             catchall: bool = True,
+                             gidmap: dict[str, int] | None = None) -> list[dict]:
     """Build the CDI device entries for a list of device nodes.
 
     nickname:    base name for the emitted devices, suffixed with the node index
@@ -1458,13 +1513,63 @@ def generate_devicenodes_cdi(nickname: str, filesglob: list[str],
     filesglob:   the device nodes to expose
     pernode:     emit one device per node (renderD128, video0, ...)
     catchall:    emit the '<nickname>:all' device covering every node at once
+    gidmap:      the group to name for each node, from node_gid_map()
+
+    A deviceNodes entry is the path, the node's group and the mode to create it
+    with. The type and major/minor the runtime still fills in from the host
+    node it resolves, and no uid is named, so the node keeps the identity the
+    host gave it in every respect the spec does not spell out.
+
+    The gid is the group that owns the node on this board, the same one the
+    device grants through additionalGids (see node_additional_gids()), and the
+    mode is DEVICE_NODE_FILE_MODE. Both describe the node the runtime creates
+    inside the container, not the host node: together they make it openable by
+    a container user that joined the group, on a runtime that creates the node
+    fresh rather than carrying the host's ownership and mode over with it.
+    Nothing on the host is read other than the group, and nothing on it is
+    changed.
+
+    A node missing from gidmap is emitted without a gid, there being no group
+    read for it to name, and keeps the mode.
+
+    Each device grants the groups of its own nodes and no others, so asking for
+    'video0' joins the group owning /dev/video0 and not whatever group the node
+    beside it happens to be in. A catch-all device hands over every node and so
+    grants every group among them.
 
     A class assembled from several globs calls this once per glob, with
     catchall=False on all but one so the ':all' device is not defined twice, and
-    a final pernode=False call to emit a single catch-all spanning the lot.
+    a final pernode=False call to emit a single catch-all spanning the lot. Each
+    such call is given the whole class's gidmap and takes from it the nodes it
+    is emitting, so a glob is granted its own groups rather than the class's.
     """
     if filesglob:
         logging.info("Generating CDI entries for '%s' with %d node(s)", nickname, len(filesglob))
+        def node_entry(node: str) -> dict:
+            # One deviceNodes entry: the path, the group resolved for that node
+            # where there is one, and the mode to create the node with. The gid
+            # is per node because one class can span several groups on a board,
+            # which is the same reason node_gid_map() resolves it per node; the
+            # mode is the same for every node (see DEVICE_NODE_FILE_MODE).
+            entry = {"path": node}
+            nodegid = (gidmap or {}).get(node)
+            if nodegid is not None:
+                entry["gid"] = nodegid
+            entry["fileMode"] = DEVICE_NODE_FILE_MODE
+            return entry
+
+        def node_container_edits(nodes: list[str]) -> dict:
+            # The containerEdits of one device: the nodes it hands over and the
+            # groups owning them. deviceNodes comes before additionalGids, the
+            # order the ContainerEdits struct declares them in, and the groups
+            # are left out when the nodes named none.
+            edits = {"deviceNodes": [node_entry(node) for node in nodes]}
+            devicegids = node_additional_gids(
+                (gidmap or {}).get(node) for node in nodes)
+            if devicegids:
+                edits["additionalGids"] = devicegids
+            return edits
+
         def node_vendor(node: str) -> str | None:
             # The vendor a devicetree-style node name is qualified with:
             # /dev/dma_heap/qcom,system is the vendor's spelling of the plain
@@ -1483,7 +1588,7 @@ def generate_devicenodes_cdi(nickname: str, filesglob: list[str],
         devicenodelist = []
         devicenodeindex = 0
         for devicenode in sorted(filesglob) if pernode else []:
-            device_pathlist = { "deviceNodes": [{"path": devicenode}] }
+            device_pathlist = node_container_edits([devicenode])
             cdi_index = get_devicenode_index(devicenode)
             vendor = node_vendor(devicenode)
             # If there's only one match *and* it doesn't have its own index, don't add the '0' index
@@ -1509,9 +1614,10 @@ def generate_devicenodes_cdi(nickname: str, filesglob: list[str],
         # Build a catch-all entry that exposes every node in this class at once;
         # useful when a container needs the full set without listing them individually
         if catchall:
-            device_paths = [{"path": devicenode}
-                            for devicenode in sorted(filesglob)]
-            device_pathlist = { "deviceNodes":  device_paths  }
+            # Reuse the per-device logic, so a node carries the same entry here
+            # as it does under its own name, and the device grants the groups of
+            # every node it hands over rather than of one of them
+            device_pathlist = node_container_edits(sorted(filesglob))
             device_entries = { "name": nickname+":all", "containerEdits": device_pathlist }
             logging.debug("CDI catch-all entry: %s", device_entries)
             devicenodelist.append(device_entries)
@@ -1566,8 +1672,7 @@ def spec_annotations(vendor: str) -> dict[str, str]:
             for key, value in SPEC_ANNOTATIONS.items()}
 
 def build_cdi_spec(cdiclass: str, devices: list[dict],
-                   mountentries: list[dict | None],
-                   additionalgids: list[int] | None = None) -> dict:
+                   mountentries: list[dict | None]) -> dict:
     """Assemble a single CDI specification dict for one device class.
 
     The returned structure follows the CDI spec format defined by the CNCF
@@ -1579,25 +1684,33 @@ def build_cdi_spec(cdiclass: str, devices: list[dict],
     devices:        list of CDI device entries (as built by generate_devicenodes_cdi)
     mountentries:   list of mount dicts attached to containerEdits.mounts; the
                     caller decides what belongs to this class (the DSP firmware
-                    for the fastrpc classes, the sockets for the socket-backed
-                    ones, nothing for the rest)
-    additionalgids: supplementary groups the container needs to reach the paths
-                    this class passes through
+                    for the fastrpc classes, nothing for the rest)
 
-    No spec-level env is emitted: the variables naming a socket are carried by
-    the device that mounts it, so a container is told about the socket it asked
-    for and no other (see socket_container_edits()).
+    The spec level carries the mounts that belong to every device of the class
+    and nothing else. What a single device hands over rides on that device, so
+    a container gets what it asked for and not the union of what the class
+    offers:
 
-    Each of the containerEdits fields is emitted only when it has something in
-    it: a class that mounts nothing or grants no group leaves the field out
-    rather than carrying an empty list, so the spec names what it actually does.
+      - no spec-level env, the variables naming a socket being carried by the
+        device that mounts it (see socket_container_edits())
+      - no spec-level additionalGids, each device granting the groups owning
+        its own paths (see node_additional_gids())
+      - no spec-level deviceNodes, a node being the device that names it
+
+    The DSP firmware is at the spec level because it is not one device's: the
+    Hexagon shell and its runtime are what any FastRPC client of that DSP
+    opens, by fixed path, whichever of the class's nodes it was handed.
+
+    containerEdits is emitted only when it has something in it, so a class that
+    mounts nothing leaves the field out rather than carrying an empty map and
+    the spec names what it actually does.
 
     Every spec carries the SPEC_ANNOTATIONS note marking the file as generated,
     since JSON has no comment to put it in.
 
-    Access is expressed entirely through additionalGids: the container joins
-    every group owning one of the class's host paths, and nothing is changed on
-    the host filesystem.
+    Access is expressed entirely through additionalGids and the gid on each
+    node: the container joins the groups owning the paths the device it asked
+    for hands over, and nothing is changed on the host filesystem.
 
     This function is pure (no filesystem access) so the generated spec can be
     validated by the upstream 'cdi' tool in the unit tests.
@@ -1609,8 +1722,6 @@ def build_cdi_spec(cdiclass: str, devices: list[dict],
     cdi["annotations"] = spec_annotations(vendor)
     cdi["devices"] = devices
     container_edits = {}
-    if additionalgids:
-        container_edits["additionalGids"] = additionalgids
     mounts = list(mountentries or [])
     if mounts:
         container_edits["mounts"] = mounts
@@ -1666,14 +1777,16 @@ def main() -> int:
     destdir = args.destdir
     cdifilename = args.cdifilename
 
-    classgids = {}
-
     def resolve_gids(cdiclass: str, paths: list[str],
                      what: str = "nodes") -> dict[str, int]:
-        """Resolve the group of every path of a class and record the union."""
-        gidmap = node_gid_map(cdiclass, paths, args.gid, what)
-        classgids.setdefault(cdiclass, set()).update(gidmap.values())
-        return gidmap
+        """Resolve the group of every path of a class.
+
+        The map is handed to whatever builds the class's devices, each of which
+        takes from it the paths it is emitting: the groups are granted per
+        device rather than collected into a class-wide union, so a container
+        joins the groups of what it asked for (see node_additional_gids()).
+        """
+        return node_gid_map(cdiclass, paths, args.gid, what)
 
     # Default empty results for all classes.
     gpu_cdi = []
@@ -1693,15 +1806,17 @@ def main() -> int:
         cardnodes = find_devicenodes('/dev/dri/card*')
         kgslnodes = find_devicenodes('/dev/kgsl-3d*')
         gpunodes = rendernodes + cardnodes + kgslnodes
-        resolve_gids('gpu', gpunodes)
+        gpugids = resolve_gids('gpu', gpunodes)
         render_cdi = generate_devicenodes_cdi('renderD', rendernodes,
-                                              catchall=False)
+                                              catchall=False, gidmap=gpugids)
         render_all_cdi = generate_devicenodes_cdi('render', rendernodes,
-                                                  pernode=False)
-        card_cdi = generate_devicenodes_cdi('card', cardnodes, catchall=False)
+                                                  pernode=False, gidmap=gpugids)
+        card_cdi = generate_devicenodes_cdi('card', cardnodes, catchall=False,
+                                            gidmap=gpugids)
         kgsl_cdi = generate_devicenodes_cdi('kgsl-3d', kgslnodes,
-                                            catchall=False)
-        gpu_all_cdi = generate_devicenodes_cdi('gpu', gpunodes, pernode=False)
+                                            catchall=False, gidmap=gpugids)
+        gpu_all_cdi = generate_devicenodes_cdi('gpu', gpunodes, pernode=False,
+                                               gidmap=gpugids)
         gpu_cdi = (render_cdi + render_all_cdi + card_cdi + kgsl_cdi
                    + gpu_all_cdi)
 
@@ -1710,38 +1825,41 @@ def main() -> int:
     # TODO: add input/output filters to make selecting between encoders, decoders and cameras easier
     if 'v4l2' in enabled_classes:
         videonodes = find_devicenodes('/dev/video*')
-        resolve_gids('v4l2', videonodes)
-        video_cdi = generate_devicenodes_cdi('video', videonodes)
+        videogids = resolve_gids('v4l2', videonodes)
+        video_cdi = generate_devicenodes_cdi(
+            'video', videonodes, gidmap=videogids)
 
     # Camera
     # Socket mounts: cam_server
     if 'camera' in enabled_classes:
         camerasockets = find_sockets('camera')
-        resolve_gids('camera', camerasockets, "sockets")
-        camera_cdi = generate_sockets_cdi('camera', camerasockets)
+        cameragids = resolve_gids('camera', camerasockets, "sockets")
+        camera_cdi = generate_sockets_cdi('camera', camerasockets, cameragids)
 
     # Audio
     # Socket mounts: pulse, pipewire; each device emits PULSE_SERVER or
     # PIPEWIRE_REMOTE for the socket it mounts, and XDG_RUNTIME_DIR
     if 'audio' in enabled_classes:
         audiosockets = find_sockets('audio')
-        resolve_gids('audio', audiosockets, "sockets")
-        audio_cdi = generate_sockets_cdi('audio', audiosockets)
+        audiogids = resolve_gids('audio', audiosockets, "sockets")
+        audio_cdi = generate_sockets_cdi('audio', audiosockets, audiogids)
 
     # Display
     # Socket mounts: wayland; each device emits WAYLAND_DISPLAY for the socket
     # it mounts, and XDG_RUNTIME_DIR
     if 'display' in enabled_classes:
         displaysockets = find_sockets('display')
-        resolve_gids('display', displaysockets, "sockets")
-        display_cdi = generate_sockets_cdi('display', displaysockets)
+        displaygids = resolve_gids('display', displaysockets, "sockets")
+        display_cdi = generate_sockets_cdi('display', displaysockets,
+                                           displaygids)
 
     # DMA heap
     # Device nodes: /dev/dma_heap/*system
     if 'dmaheap' in enabled_classes:
         dmaheaps = find_devicenodes('/dev/dma_heap/*system')
-        resolve_gids('dmaheap', dmaheaps)
-        dmaheap_cdi = generate_devicenodes_cdi('dmaheap-system', dmaheaps)
+        dmaheapgids = resolve_gids('dmaheap', dmaheaps)
+        dmaheap_cdi = generate_devicenodes_cdi(
+            'dmaheap-system', dmaheaps, gidmap=dmaheapgids)
 
     # FastRPC / DSP
     # Device nodes: the unindexed node each class spells, where there is one,
@@ -1749,19 +1867,25 @@ def main() -> int:
     if 'fastrpc-cdsp' in enabled_classes:
         cdsps = (find_devicenodes('/dev/fastrpc-cdsp')
                  + find_devicenodes('/dev/fastrpc-cdsp[0-9]'))
-        resolve_gids('fastrpc-cdsp', cdsps)
-        cdsps_cdi = generate_devicenodes_cdi('fastrpc-cdsp', cdsps)
+        cdspgids = resolve_gids('fastrpc-cdsp', cdsps)
+        cdsps_cdi = generate_devicenodes_cdi(
+            'fastrpc-cdsp', cdsps,
+            gidmap=cdspgids)
 
     if 'fastrpc-adsp' in enabled_classes:
         adsps = (find_devicenodes('/dev/fastrpc-adsp')
                  + find_devicenodes('/dev/fastrpc-adsp[0-9]'))
-        resolve_gids('fastrpc-adsp', adsps)
-        adsps_cdi = generate_devicenodes_cdi('fastrpc-adsp', adsps)
+        adspgids = resolve_gids('fastrpc-adsp', adsps)
+        adsps_cdi = generate_devicenodes_cdi(
+            'fastrpc-adsp', adsps,
+            gidmap=adspgids)
 
     if 'fastrpc-gdsp' in enabled_classes:
         gdsps = find_devicenodes('/dev/fastrpc-gdsp[0-9]')
-        resolve_gids('fastrpc-gdsp', gdsps)
-        gdsps_cdi = generate_devicenodes_cdi('fastrpc-gdsp', gdsps)
+        gdspgids = resolve_gids('fastrpc-gdsp', gdsps)
+        gdsps_cdi = generate_devicenodes_cdi(
+            'fastrpc-gdsp', gdsps,
+            gidmap=gdspgids)
 
     # FastRPC / DSP firmware
     # Where this board's Hexagon firmware is, resolved per class: the
@@ -1849,11 +1973,12 @@ def main() -> int:
 
             continue
 
-        # A variable pointing a client at a socket is on the device that
-        # mounts it, put there by generate_sockets_cdi(), so nothing is
-        # resolved per class here.
-        cdi = build_cdi_spec(cdiclass, devices, classmounts,
-                             node_additional_gids(classgids.get(cdiclass)))
+        # A variable pointing a client at a socket, and the groups owning the
+        # paths a device hands over, are both on the device itself, put there
+        # by generate_sockets_cdi() and generate_devicenodes_cdi(). Nothing is
+        # resolved per class here: the spec level carries only the mounts that
+        # belong to every device of the class.
+        cdi = build_cdi_spec(cdiclass, devices, classmounts)
         if args.dry_run:
             logging.info("Dry run: skipping CDI JSON write to %s", cdipath)
             continue
