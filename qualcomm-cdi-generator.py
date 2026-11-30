@@ -35,8 +35,24 @@ known_classes = ['gpu', 'v4l2', 'dmaheap', 'fastrpc-cdsp', 'fastrpc-adsp']
 # Emitting it under an older version makes the spec fail validation.
 CDI_VERSION = "0.7.0"
 
-# CDI vendor namespace prefixed to every generated 'kind' (e.g. qualcomm.com/gpu)
+# CDI vendor namespaces a generated 'kind' is prefixed with, and the classes
+# that are not in the Qualcomm one.
+#
+# A kind names the vendor whose interface the class is, and v4l2 is nobody's in
+# particular: it is the kernel's own video interface, and nothing about the
+# spec describing it is Qualcomm specific -- the same one describes the same
+# nodes on any Linux host. It is emitted as linux.org/v4l2 and the hardware
+# classes as qualcomm.com/<class>.
+#
+# A spec is named on disk after the vendor it is in as well, so the file
+# holding a kind says which namespace it came from: linux.org/v4l2 is written
+# to linux-v4l2.json beside the qualcomm.com/gpu in qualcomm-gpu.json (see
+# class_vendor() and class_spec_filename()).
 CDI_VENDOR = "qualcomm.com"
+LINUX_VENDOR = "linux.org"
+CLASS_VENDOR = {
+    'v4l2': LINUX_VENDOR,
+}
 
 # Indentation of the generated JSON. The specs are read and diffed by hand when
 # a target does not expose what was expected, so they are written formatted
@@ -285,6 +301,36 @@ def get_devicenode_index(nodename: str) -> int | None:
     nodeindex = re.search(r'\d+$', nodename)
     return int(nodeindex.group()) if nodeindex else None
 
+def class_vendor(cdiclass: str) -> str:
+    """Return the CDI vendor namespace one class's spec is emitted under.
+
+    CLASS_VENDOR names the classes that are not in the Qualcomm namespace --
+    the kernel's video interface -- and every other class is, so the 'kind'
+    says whose interface the container is asking for (see CDI_VENDOR).
+    """
+    return CLASS_VENDOR.get(cdiclass, CDI_VENDOR)
+
+def class_spec_filename(cdiclass: str, stem: str, suffix: str) -> str:
+    """Return the file name one class's spec is written to.
+
+    The name is '<stem>-<class><suffix>' with the stem naming the vendor the
+    spec is in: a class emitted under another vendor than CDI_VENDOR takes
+    that vendor's first label, so linux.org/v4l2 is written to linux-v4l2.json
+    and qualcomm.com/gpu to qualcomm-gpu.json. Telling the two apart on disk is
+    what keeps a 'kind' readable off the file holding it, and it is also what a
+    reader of /run/cdi sees without opening anything.
+
+    stem and suffix are --cdifilename's, so the default qualcomm.json gives
+    the qualcomm-<class>.json the hardware classes have always been written
+    to, and a run naming another base renames those with it. The other
+    namespaces follow their own vendor instead: what the option sets is the
+    Qualcomm base name, not a prefix for every spec whatever its kind.
+    """
+    vendor = class_vendor(cdiclass)
+    if vendor != CDI_VENDOR:
+        stem = vendor.partition('.')[0]
+    return "%s-%s%s" % (stem, cdiclass, suffix)
+
 def spec_annotations(vendor: str) -> dict[str, str]:
     """Return the spec-level annotations naming this file as generated.
 
@@ -304,7 +350,8 @@ def build_cdi_spec(cdiclass: str, devices: list[dict],
     Container Device Interface project:
         https://github.com/cncf-tags/container-device-interface
 
-    cdiclass:       device class name, suffixed onto CDI_VENDOR for the 'kind'
+    cdiclass:       device class name, suffixed onto the class's vendor for the
+                    'kind' (see class_vendor())
     devices:        list of CDI device entries (as built by generate_devicenodes_cdi)
     enventries:     list of "KEY=value" strings added to containerEdits.env
     mountentries:   list of mount dicts; only attached for fastrpc classes
@@ -325,10 +372,11 @@ def build_cdi_spec(cdiclass: str, devices: list[dict],
     This function is pure (no filesystem access) so the generated spec can be
     validated by the upstream 'cdi' tool in the unit tests.
     """
-    cdi = {"cdiVersion": CDI_VERSION, "kind": CDI_VENDOR + "/" + cdiclass}
+    vendor = class_vendor(cdiclass)
+    cdi = {"cdiVersion": CDI_VERSION, "kind": vendor + "/" + cdiclass}
     # Emitted here, between 'kind' and 'devices', where the Spec struct declares
     # it and where the comment would have gone (see SPEC_ANNOTATIONS).
-    cdi["annotations"] = spec_annotations(CDI_VENDOR)
+    cdi["annotations"] = spec_annotations(vendor)
     cdi["devices"] = devices
     container_edits = {}
     # First in the map, the order the ContainerEdits struct declares it in.
@@ -484,8 +532,11 @@ def main() -> int:
     cdifilename_suffix = Path(cdifilename).suffix
 
     for cdiclass, devices in cdi_sections:
-        section_filename = "%s-%s%s" % (cdifilename_stem, cdiclass, cdifilename_suffix)
-        cdipath = dynamiccdidir.joinpath(section_filename)
+        cdipath = dynamiccdidir.joinpath(
+            class_spec_filename(
+                cdiclass,
+                cdifilename_stem,
+                cdifilename_suffix))
 
         if not devices:
             logging.debug("No devices found for '%s'", cdiclass)

@@ -71,7 +71,7 @@ The tool probes the hardware and writes one CDI JSON file per device class under
 | Option | Long form | Default | Description |
 |--------|-----------|---------|-------------|
 | `-d` | `--destdir` | `/` | Root directory for all output paths |
-| `-c` | `--cdifilename` | `qualcomm.json` | CDI filename base; the device class is inserted before the extension, e.g. `qualcomm.json` → `qualcomm-gpu.json` |
+| `-c` | `--cdifilename` | `qualcomm.json` | CDI filename base for the `qualcomm.com` specs; the device class is inserted before the extension, e.g. `qualcomm.json` → `qualcomm-gpu.json`. A spec in another vendor namespace is named after that vendor instead, e.g. `linux-v4l2.json` |
 | `-C` | `--classes` | all | Comma-separated list of CDI classes to generate. Available: `gpu`, `v4l2`, `dmaheap`, `fastrpc-cdsp`, `fastrpc-adsp` |
 | `-g` | `--gid` | from the host nodes | gid to grant via `additionalGids`, replacing the group read from each host device node; must be 1 or higher |
 | `-n` | `--dry-run` | off | Probe devices but do not write any files |
@@ -208,7 +208,7 @@ INFO: Generating CDI entries for 'fastrpc-adsp' with 1 node(s)
 INFO: Detected Arduino Monza from devicetree
 INFO: Found 14 nodes for pattern /usr/share/*/*/*/*/dsp/
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-gpu.json
-INFO: Wrote CDI JSON: /run/cdi/qualcomm-v4l2.json
+INFO: Wrote CDI JSON: /run/cdi/linux-v4l2.json
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-dmaheap.json
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-fastrpc-cdsp.json
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-fastrpc-adsp.json
@@ -228,37 +228,37 @@ Server:
   cdi: qualcomm.com/fastrpc-cdsp=fastrpc-cdsp:all
   cdi: qualcomm.com/gpu=renderD128
   cdi: qualcomm.com/gpu=renderD:all
-  cdi: qualcomm.com/v4l2=video0
-  cdi: qualcomm.com/v4l2=video1
-  cdi: qualcomm.com/v4l2=video10
-  cdi: qualcomm.com/v4l2=video11
-  cdi: qualcomm.com/v4l2=video12
-  cdi: qualcomm.com/v4l2=video13
-  cdi: qualcomm.com/v4l2=video14
-  cdi: qualcomm.com/v4l2=video15
-  cdi: qualcomm.com/v4l2=video16
-  cdi: qualcomm.com/v4l2=video17
-  cdi: qualcomm.com/v4l2=video18
-  cdi: qualcomm.com/v4l2=video19
-  cdi: qualcomm.com/v4l2=video2
-  cdi: qualcomm.com/v4l2=video20
-  cdi: qualcomm.com/v4l2=video21
-  cdi: qualcomm.com/v4l2=video22
-  cdi: qualcomm.com/v4l2=video23
-  cdi: qualcomm.com/v4l2=video24
-  cdi: qualcomm.com/v4l2=video25
-  cdi: qualcomm.com/v4l2=video26
-  cdi: qualcomm.com/v4l2=video27
-  cdi: qualcomm.com/v4l2=video28
-  cdi: qualcomm.com/v4l2=video29
-  cdi: qualcomm.com/v4l2=video3
-  cdi: qualcomm.com/v4l2=video4
-  cdi: qualcomm.com/v4l2=video5
-  cdi: qualcomm.com/v4l2=video6
-  cdi: qualcomm.com/v4l2=video7
-  cdi: qualcomm.com/v4l2=video8
-  cdi: qualcomm.com/v4l2=video9
-  cdi: qualcomm.com/v4l2=video:all
+  cdi: linux.org/v4l2=video0
+  cdi: linux.org/v4l2=video1
+  cdi: linux.org/v4l2=video10
+  cdi: linux.org/v4l2=video11
+  cdi: linux.org/v4l2=video12
+  cdi: linux.org/v4l2=video13
+  cdi: linux.org/v4l2=video14
+  cdi: linux.org/v4l2=video15
+  cdi: linux.org/v4l2=video16
+  cdi: linux.org/v4l2=video17
+  cdi: linux.org/v4l2=video18
+  cdi: linux.org/v4l2=video19
+  cdi: linux.org/v4l2=video2
+  cdi: linux.org/v4l2=video20
+  cdi: linux.org/v4l2=video21
+  cdi: linux.org/v4l2=video22
+  cdi: linux.org/v4l2=video23
+  cdi: linux.org/v4l2=video24
+  cdi: linux.org/v4l2=video25
+  cdi: linux.org/v4l2=video26
+  cdi: linux.org/v4l2=video27
+  cdi: linux.org/v4l2=video28
+  cdi: linux.org/v4l2=video29
+  cdi: linux.org/v4l2=video3
+  cdi: linux.org/v4l2=video4
+  cdi: linux.org/v4l2=video5
+  cdi: linux.org/v4l2=video6
+  cdi: linux.org/v4l2=video7
+  cdi: linux.org/v4l2=video8
+  cdi: linux.org/v4l2=video9
+  cdi: linux.org/v4l2=video:all
 [...]
 (cdi) root@ventunoq:~# cdi classes
 CDI device classes found:
@@ -266,7 +266,7 @@ CDI device classes found:
   1. fastrpc-adsp (1 vendors: qualcomm.com)
   2. fastrpc-cdsp (1 vendors: qualcomm.com)
   3. gpu (1 vendors: qualcomm.com)
-  4. v4l2 (1 vendors: qualcomm.com)
+  4. v4l2 (1 vendors: linux.org)
 (cdi) root@ventunoq:~# cdi devices
 CDI devices found:
   0. qualcomm.com/dmaheap=dmaheap-system
@@ -277,37 +277,37 @@ CDI devices found:
   5. qualcomm.com/fastrpc-cdsp=fastrpc-cdsp:all
   6. qualcomm.com/gpu=renderD128
   7. qualcomm.com/gpu=renderD:all
-  8. qualcomm.com/v4l2=video0
-  9. qualcomm.com/v4l2=video1
-  10. qualcomm.com/v4l2=video10
-  11. qualcomm.com/v4l2=video11
-  12. qualcomm.com/v4l2=video12
-  13. qualcomm.com/v4l2=video13
-  14. qualcomm.com/v4l2=video14
-  15. qualcomm.com/v4l2=video15
-  16. qualcomm.com/v4l2=video16
-  17. qualcomm.com/v4l2=video17
-  18. qualcomm.com/v4l2=video18
-  19. qualcomm.com/v4l2=video19
-  20. qualcomm.com/v4l2=video2
-  21. qualcomm.com/v4l2=video20
-  22. qualcomm.com/v4l2=video21
-  23. qualcomm.com/v4l2=video22
-  24. qualcomm.com/v4l2=video23
-  25. qualcomm.com/v4l2=video24
-  26. qualcomm.com/v4l2=video25
-  27. qualcomm.com/v4l2=video26
-  28. qualcomm.com/v4l2=video27
-  29. qualcomm.com/v4l2=video28
-  30. qualcomm.com/v4l2=video29
-  31. qualcomm.com/v4l2=video3
-  32. qualcomm.com/v4l2=video4
-  33. qualcomm.com/v4l2=video5
-  34. qualcomm.com/v4l2=video6
-  35. qualcomm.com/v4l2=video7
-  36. qualcomm.com/v4l2=video8
-  37. qualcomm.com/v4l2=video9
-  38. qualcomm.com/v4l2=video:all
+  8. linux.org/v4l2=video0
+  9. linux.org/v4l2=video1
+  10. linux.org/v4l2=video10
+  11. linux.org/v4l2=video11
+  12. linux.org/v4l2=video12
+  13. linux.org/v4l2=video13
+  14. linux.org/v4l2=video14
+  15. linux.org/v4l2=video15
+  16. linux.org/v4l2=video16
+  17. linux.org/v4l2=video17
+  18. linux.org/v4l2=video18
+  19. linux.org/v4l2=video19
+  20. linux.org/v4l2=video2
+  21. linux.org/v4l2=video20
+  22. linux.org/v4l2=video21
+  23. linux.org/v4l2=video22
+  24. linux.org/v4l2=video23
+  25. linux.org/v4l2=video24
+  26. linux.org/v4l2=video25
+  27. linux.org/v4l2=video26
+  28. linux.org/v4l2=video27
+  29. linux.org/v4l2=video28
+  30. linux.org/v4l2=video29
+  31. linux.org/v4l2=video3
+  32. linux.org/v4l2=video4
+  33. linux.org/v4l2=video5
+  34. linux.org/v4l2=video6
+  35. linux.org/v4l2=video7
+  36. linux.org/v4l2=video8
+  37. linux.org/v4l2=video9
+  38. linux.org/v4l2=video:all
 ```
 
 You can then pass one or more of the above entries to the runtime:
@@ -351,7 +351,20 @@ INFO: Completed Qualcomm CDI generation
 
 ### CDI file structure
 
-The tool writes one JSON file per device class. Each file has a `kind` matching its class (e.g. `qualcomm.com/gpu`). The `fastrpc` files additionally include bind-mounts for Hexagon DSP firmware found under `/usr/share/*/*/*/*/dsp/` and the devicetree model string, since those binaries are tightly coupled to the in-kernel firmware loader.
+The tool writes one JSON file per device class. Each file has a `kind` of `<vendor>/<class>` and is named after that vendor — `qualcomm-gpu.json` holds `qualcomm.com/gpu` and `linux-v4l2.json` holds `linux.org/v4l2` — so a kind is readable off the file holding it. The `fastrpc` files additionally include bind-mounts for Hexagon DSP firmware found under `/usr/share/*/*/*/*/dsp/` and the devicetree model string, since those binaries are tightly coupled to the in-kernel firmware loader.
+
+#### Vendor namespaces
+
+A `kind` names the vendor whose interface the class is, and one of them is
+nobody's in particular: `v4l2` is the kernel's own video interface, and nothing
+about the spec describing it is Qualcomm specific — the same spec describes the
+same nodes on any Linux host. It is therefore emitted as `linux.org/v4l2` and
+written to `linux-v4l2.json`, beside the `qualcomm-*.json` of the hardware
+classes, and a container asks for it as `--device linux.org/v4l2=video0`.
+
+`--cdifilename` sets the base name of the Qualcomm specs and renames those with
+it; a spec in another namespace follows its own vendor instead. The option is a
+base name for one vendor, not a prefix for every kind.
 
 Each `containerEdits` field is emitted only when it has something in it, so a
 class that mounts nothing, sets no variable and grants no group carries no
