@@ -38,6 +38,40 @@ CDI_VERSION = "0.7.0"
 # CDI vendor namespace prefixed to every generated 'kind' (e.g. qualcomm.com/gpu)
 CDI_VENDOR = "qualcomm.com"
 
+# Indentation of the generated JSON. The specs are read and diffed by hand when
+# a target does not expose what was expected, so they are written formatted
+# rather than as one long line. Runtimes parse either form identically.
+JSON_INDENT = 2
+
+# The "this file was generated" note carried at the top of every spec.
+#
+# JSON has no comment syntax, so the note rides in the spec's own 'annotations'
+# map, which build_cdi_spec() emits between 'kind' and 'devices' -- the top of
+# the file, where the comment would have gone, and the order the CDI Spec struct
+# declares. CDI defines the field as specific to itself and not affecting
+# container metadata, so the note describes the spec to whoever reads it and
+# never reaches the workload.
+#
+# Only a field the Spec struct declares may be emitted: the runtimes unmarshal
+# these files with unknown fields disallowed and reject the whole spec on the
+# first key they do not recognise, which costs the container every device in the
+# class.
+#
+# The keys are qualified with the vendor of the spec they sit on, so they read
+# like the 'kind' next to them and cannot collide with another tool's metadata
+# on the same spec.
+#
+# No timestamp or hostname is recorded: two runs that probe the same devices
+# should produce byte-identical files, so that a diff after an upgrade or a
+# hardware change shows only what actually changed.
+SPEC_ANNOTATIONS = {
+    'generated-by': "qualcomm-cdi-generator",
+    'generated-note': "This file is generated from the devices discovered "
+                      "on this host. Any manual changes will be overwritten, "
+                      "as the file is regenerated from scratch on every "
+                      "system boot by the qualcomm-cdi-generator.service",
+}
+
 def node_gid_map(cdiclass: str, nodes: list[str] | None = None,
                  gid: int | None = None, what: str = "nodes") -> dict[str, int]:
     """Map each device node of one class to the group to grant for it.
@@ -251,6 +285,16 @@ def get_devicenode_index(nodename: str) -> int | None:
     nodeindex = re.search(r'\d+$', nodename)
     return int(nodeindex.group()) if nodeindex else None
 
+def spec_annotations(vendor: str) -> dict[str, str]:
+    """Return the spec-level annotations naming this file as generated.
+
+    The keys of SPEC_ANNOTATIONS are qualified with the vendor of the spec they
+    are emitted on rather than being spelled out with the prefix, so the prefix
+    cannot drift from the 'kind' it is shared with.
+    """
+    return {vendor + "/" + key: value
+            for key, value in SPEC_ANNOTATIONS.items()}
+
 def build_cdi_spec(cdiclass: str, devices: list[dict],
                    enventries: list[str], mountentries: list[dict | None],
                    additionalgids: list[int] | None = None) -> dict:
@@ -267,6 +311,13 @@ def build_cdi_spec(cdiclass: str, devices: list[dict],
     additionalgids: supplementary groups the container needs to reach the paths
                     this class passes through
 
+    Each of the containerEdits fields is emitted only when it has something in
+    it: a class that mounts nothing or grants no group leaves the field out
+    rather than carrying an empty list, so the spec names what it actually does.
+
+    Every spec carries the SPEC_ANNOTATIONS note marking the file as generated,
+    since JSON has no comment to put it in.
+
     Access is expressed entirely through additionalGids: the container joins
     every group owning one of the class's host paths, and nothing is changed on
     the host filesystem.
@@ -275,17 +326,50 @@ def build_cdi_spec(cdiclass: str, devices: list[dict],
     validated by the upstream 'cdi' tool in the unit tests.
     """
     cdi = {"cdiVersion": CDI_VERSION, "kind": CDI_VENDOR + "/" + cdiclass}
+    # Emitted here, between 'kind' and 'devices', where the Spec struct declares
+    # it and where the comment would have gone (see SPEC_ANNOTATIONS).
+    cdi["annotations"] = spec_annotations(CDI_VENDOR)
     cdi["devices"] = devices
-    container_edits = {"env": enventries}
+    container_edits = {}
+    # First in the map, the order the ContainerEdits struct declares it in.
+    if enventries:
+        container_edits["env"] = list(enventries)
     if additionalgids:
         container_edits["additionalGids"] = additionalgids
     # Only bind-mount DSP firmware and devicetree for fastrpc device classes,
     # as those are the only classes that use Hexagon binaries
     if "fastrpc" in cdiclass:
         # filter(None, ...) strips any None placeholders left in the pre-allocated list
-        container_edits["mounts"] = list(filter(None, mountentries))
-    cdi["containerEdits"] = container_edits
+        mounts = list(filter(None, mountentries or []))
+        if mounts:
+            container_edits["mounts"] = mounts
+    if container_edits:
+        cdi["containerEdits"] = container_edits
     return cdi
+
+def is_generated_cdi(path: Path) -> bool:
+    """Return whether path is a CDI spec generated by this tool.
+
+    A spec is only ever removed when its own annotations say this tool wrote
+    it, so a file dropped in /run/cdi by hand or by another generator is left
+    alone rather than deleted on the strength of its name alone.
+    """
+    try:
+        with open(path, "r") as specfile:
+            spec = json.load(specfile)
+    except (OSError, ValueError) as err:
+        logging.debug("Cannot inspect %s: %s", path, err)
+        return False
+
+    annotations = spec.get("annotations")
+    if not isinstance(annotations, dict):
+        return False
+
+    return any(
+        key.endswith("/generated-by")
+        and value == "qualcomm-cdi-generator"
+        for key, value in annotations.items()
+    )
 
 def main() -> int:
     args = parse_args()
@@ -389,38 +473,83 @@ def main() -> int:
         ('fastrpc-cdsp', cdsps_cdi),
         ('fastrpc-adsp', adsps_cdi),
     ]
+    # Only the classes this run was asked for. A default run enables every
+    # known class, so every section is kept and a class whose devices have
+    # gone away still has its stale spec removed; a run naming --classes keeps
+    # the named ones alone, which is what leaves every other CDI spec on the
+    # host untouched rather than written or removed.
     cdi_sections = [(c, d) for c, d in cdi_sections if c in enabled_classes]
     dynamiccdidir = Path(destdir).joinpath('run/cdi')
     cdifilename_stem = Path(cdifilename).stem
     cdifilename_suffix = Path(cdifilename).suffix
 
-    # Older versions wrote a single monolithic CDI file (e.g. qualcomm.json); we
-    # now write one file per device class (qualcomm-gpu.json, ...). Remove any
-    # leftover monolithic file so it cannot define conflicting/stale devices
-    # alongside the per-class files.
-    legacy_cdi = dynamiccdidir.joinpath(cdifilename)
-    if legacy_cdi.is_file():
-        if args.dry_run:
-            logging.info("Dry run: would remove old style monolithic CDI %s", legacy_cdi)
-        else:
-            logging.warning("Old style monolithic CDI detected, removing %s", legacy_cdi)
-            legacy_cdi.unlink()
-
     for cdiclass, devices in cdi_sections:
-        if not devices:
-            logging.debug("Skipping CDI file for '%s': no devices", cdiclass)
-            continue
-        cdi = build_cdi_spec(cdiclass, devices, enventries, mountentries,
-                             node_additional_gids(classgids.get(cdiclass)))
         section_filename = "%s-%s%s" % (cdifilename_stem, cdiclass, cdifilename_suffix)
         cdipath = dynamiccdidir.joinpath(section_filename)
+
+        if not devices:
+            logging.debug("No devices found for '%s'", cdiclass)
+
+            # A spec left behind by an earlier run advertises devices this host
+            # no longer has, so it goes rather than being left to hand a
+            # container a node that is not there. Only this tool's own files
+            # are removed, and only outside a dry run.
+            if not args.dry_run and cdipath.exists():
+                try:
+                    if is_generated_cdi(cdipath):
+                        logging.info("Removing stale CDI JSON: %s", cdipath)
+                        cdipath.unlink()
+                    else:
+                        logging.warning(
+                            "Not removing %s: file was not generated by this tool",
+                            cdipath)
+                except OSError as err:
+                    logging.warning(
+                        "Failed to remove stale CDI JSON %s: %s",
+                        cdipath, err)
+
+            continue
+
+        cdi = build_cdi_spec(cdiclass, devices, enventries, mountentries,
+                             node_additional_gids(classgids.get(cdiclass)))
         if args.dry_run:
             logging.info("Dry run: skipping CDI JSON write to %s", cdipath)
-        else:
-            Path(dynamiccdidir).mkdir(parents=True, exist_ok=True)
-            with open(cdipath, "w") as cdifile:
-                cdifile.write(json.dumps(cdi))
+            continue
+
+        Path(dynamiccdidir).mkdir(parents=True, exist_ok=True)
+
+        # Written beside the spec and moved onto it, so a runtime watching
+        # /run/cdi never reads a half-written file: it sees the old spec or the
+        # new one and nothing in between. os.replace() is atomic within a
+        # filesystem, which the .tmp alongside guarantees.
+        tmppath = Path(str(cdipath) + ".tmp")
+
+        try:
+            with open(tmppath, "w") as cdifile:
+                json.dump(cdi, cdifile, indent=JSON_INDENT)
+                cdifile.write("\n")
+                cdifile.flush()
+                os.fsync(cdifile.fileno())
+
+            os.replace(tmppath, cdipath)
             logging.info("Wrote CDI JSON: %s", cdipath)
+
+            # The rename itself has to reach the disk too, or a boot-time run
+            # followed by a power cut leaves the directory entry behind.
+            dirfd = os.open(dynamiccdidir, os.O_DIRECTORY)
+            try:
+                os.fsync(dirfd)
+            finally:
+                os.close(dirfd)
+
+        except OSError:
+            # Nothing is left half-written beside the spec it was meant to
+            # replace; the old spec, if any, is still in place.
+            try:
+                tmppath.unlink()
+            except OSError:
+                pass
+            raise
 
     logging.info("Completed Qualcomm CDI generation")
     return 0

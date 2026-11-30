@@ -302,10 +302,46 @@ class StructuralTests(unittest.TestCase):
                     gen.node_additional_gids(list(gidmap.values())), [],
                     cdiclass)
 
+    def test_generated_note_lives_in_the_cdi_annotations_field(self):
+        # The note rides in the spec's own 'annotations' map, the only field
+        # CDI provides for it. An underscore-prefixed spelling of our own is an
+        # unknown field and fails the whole spec to unmarshal.
+        spec = gen.build_cdi_spec("gpu", [], [], [])
+        self.assertNotIn("_annotations", spec)
+        self.assertEqual(spec["annotations"],
+                         gen.spec_annotations(gen.CDI_VENDOR))
+        self.assertIn(gen.CDI_VENDOR + "/generated-by", spec["annotations"])
+
+    def test_annotations_sit_above_the_devices(self):
+        # The note stands in for the header comment JSON cannot carry, so it
+        # has to serialise at the top of the file rather than wherever a dict
+        # happens to put it. This is also the order the Spec struct declares.
+        keys = list(gen.build_cdi_spec("gpu", [], [], []))
+        self.assertEqual(keys[:3], ["cdiVersion", "kind", "annotations"])
+        self.assertLess(keys.index("annotations"), keys.index("devices"))
+
+    def test_annotation_keys_are_vendor_qualified(self):
+        # Qualified so they read like the 'kind' they sit next to and cannot
+        # collide with another tool's metadata on the same spec.
+        for key in gen.spec_annotations(gen.CDI_VENDOR):
+            self.assertTrue(key.startswith(gen.CDI_VENDOR + "/"), key)
+
+    def test_annotations_version_is_supported(self):
+        # 'annotations' was added in CDI 0.6.0; emitting it under an older
+        # version would make the spec fail validation.
+        self.assertGreaterEqual(
+            tuple(int(p) for p in gen.CDI_VERSION.split(".")), (0, 6, 0))
+
+    def test_annotations_carry_no_timestamp_or_hostname(self):
+        # Two runs probing the same devices must produce byte-identical files,
+        # so a diff after an upgrade shows only what actually changed.
+        self.assertEqual(gen.build_cdi_spec("gpu", [], [], []),
+                         gen.build_cdi_spec("gpu", [], [], []))
+
     def test_mounts_only_for_fastrpc(self):
         mounts = [{"hostPath": "/x", "containerPath": "/x", "options": ["ro", "bind"]}]
         gpu = gen.build_cdi_spec("gpu", [], [], mounts)
-        self.assertNotIn("mounts", gpu["containerEdits"])
+        self.assertNotIn("mounts", gpu.get("containerEdits", {}))
         cdsp = gen.build_cdi_spec("fastrpc-cdsp", [], [], mounts)
         self.assertEqual(cdsp["containerEdits"]["mounts"], mounts)
 
@@ -317,10 +353,63 @@ class StructuralTests(unittest.TestCase):
         self.assertEqual(len(cdsp["containerEdits"]["mounts"]), 1)
         self.assertNotIn(None, cdsp["containerEdits"]["mounts"])
 
+    def test_mounts_omitted_when_empty(self):
+        # A class with no mounts must not leave a bare "mounts": [] behind.
+        for mounts in ([], None, [None]):
+            spec = gen.build_cdi_spec("fastrpc-cdsp", [], [], mounts)
+            self.assertNotIn("mounts", spec.get("containerEdits", {}),
+                             repr(mounts))
+
     def test_env_passthrough(self):
         env = ["MACHINE_NAME=Synthetic Board"]
         spec = gen.build_cdi_spec("fastrpc-adsp", [], env, [])
         self.assertEqual(spec["containerEdits"]["env"], env)
+
+    def test_env_omitted_when_empty(self):
+        # A run with no board name must not leave a bare "env": [] behind, the
+        # way a class with no mounts leaves no "mounts": [].
+        for env in ([], None):
+            spec = gen.build_cdi_spec("gpu", [], env, [])
+            self.assertNotIn("env", spec.get("containerEdits", {}), repr(env))
+
+    def test_container_edits_omitted_when_there_is_nothing_to_say(self):
+        # A class that mounts nothing, sets nothing and grants no group leaves
+        # the whole map out rather than carrying an empty one.
+        spec = gen.build_cdi_spec("gpu", [], [], [])
+        self.assertNotIn("containerEdits", spec)
+
+    def test_env_is_the_first_container_edit(self):
+        # The order the ContainerEdits struct declares the fields in, so the
+        # variable a reader is after is at the top of the map rather than below
+        # whichever other field happens to be there.
+        mounts = [{"hostPath": "/x", "containerPath": "/x", "options": ["ro", "bind"]}]
+        spec = gen.build_cdi_spec("fastrpc-cdsp", [],
+                                  ["TEST_VAR=test"], mounts,
+                                  [999])
+        self.assertEqual(list(spec.get("containerEdits", {})),
+                         ["env", "additionalGids", "mounts"])
+
+    def test_is_generated_cdi_recognises_this_tool_s_own_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "qualcomm-gpu.json"
+            path.write_text(json.dumps(gen.build_cdi_spec("gpu", [], [], [])))
+            self.assertTrue(gen.is_generated_cdi(path))
+
+    def test_is_generated_cdi_rejects_anything_else(self):
+        # A spec dropped in by hand or by another generator is not ours to
+        # remove, and neither is a file that is not a spec at all.
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "qualcomm-gpu.json"
+            for text in ('{"cdiVersion": "0.7.0", "kind": "qualcomm.com/gpu"}',
+                         '{"annotations": {"other.com/generated-by": "someone"}}',
+                         '{"annotations": "not even a map"}',
+                         '{"annotations": {"qualcomm.com/generated-by": "nope"}}',
+                         "not json at all",
+                         ""):
+                path.write_text(text)
+                self.assertFalse(gen.is_generated_cdi(path), text[:40])
+            # A path that is not there at all is not ours either.
+            self.assertFalse(gen.is_generated_cdi(Path(d) / "absent.json"))
 
     def test_single_unnamed_node_has_no_index(self):
         # A lone node without a trailing number should not gain a '0' suffix.
@@ -342,34 +431,128 @@ class StructuralTests(unittest.TestCase):
         self.assertIn("/dev/fastrpc-cdsp", paths)
         self.assertIn("/dev/fastrpc-cdsp-secure", paths)
 
-    def test_legacy_monolithic_cdi_removed(self):
-        # An old single-file qualcomm.json left in /run/cdi must be removed so it
-        # cannot define stale/conflicting devices alongside the per-class files.
+    def test_written_specs_are_formatted(self):
+        # The specs are read and diffed by hand on target, so they are written
+        # indented and newline-terminated rather than as one long line.
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(run_generator(["-d", d]), 0)
+            files = sorted((Path(d) / "run" / "cdi").glob("*.json"))
+            self.assertTrue(files)
+            for path in files:
+                text = path.read_text()
+                self.assertTrue(text.endswith("\n"),
+                                "%s does not end with a newline" % path.name)
+                self.assertNotEqual(len(text.splitlines()), 1,
+                                    "%s was written as a single line" % path.name)
+                # Indentation is real nesting, not a stray leading space.
+                self.assertIn('\n  "cdiVersion"', text)
+
+    def test_formatted_output_round_trips(self):
+        # Formatting must not alter what the spec says: the parsed file has to
+        # equal the spec build_cdi_spec() produced.
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(run_generator(["-d", d, "-C", "v4l2"]), 0)
+            written = self._spec(d, "qualcomm-v4l2.json")
+            self.assertEqual(written, json.loads(json.dumps(written)))
+            self.assertEqual(written["cdiVersion"], gen.CDI_VERSION)
+            self.assertIn("devices", written)
+
+    def test_two_runs_produce_identical_files(self):
+        # Nothing run-specific is recorded, so a diff after an upgrade or a
+        # hardware change shows only what actually changed.
+        texts = []
+        for _ in range(2):
+            with tempfile.TemporaryDirectory() as d:
+                self.assertEqual(run_generator(["-d", d]), 0)
+                texts.append({p.name: p.read_text() for p in
+                              (Path(d) / "run" / "cdi").glob("*.json")})
+        self.assertEqual(texts[0], texts[1])
+
+    def test_no_temporary_file_is_left_behind(self):
+        # Each spec is written to a .tmp beside it and moved into place, so a
+        # runtime watching the directory never sees a half-written file -- and
+        # never sees the .tmp either once the run is done.
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(run_generator(["-d", d]), 0)
+            leftover = sorted(p.name for p in
+                              (Path(d) / "run" / "cdi").iterdir()
+                              if p.suffix == ".tmp")
+            self.assertEqual(leftover, [])
+
+    def test_a_stale_spec_is_removed(self):
+        # A spec left by an earlier run advertises devices this host no longer
+        # has, so a run that finds the class empty takes the file away rather
+        # than leaving it to hand a container a node that is not there.
+        nonodes = dict.fromkeys(FAKE_NODES, [])
         with tempfile.TemporaryDirectory() as d:
             cdi_dir = Path(d) / "run" / "cdi"
             cdi_dir.mkdir(parents=True)
-            legacy = cdi_dir / "qualcomm.json"
-            legacy.write_text('{"cdiVersion": "0.6.0", "kind": "qualcomm.com/legacy"}')
+            stale = cdi_dir / "qualcomm-gpu.json"
+            stale.write_text(json.dumps(gen.build_cdi_spec("gpu", [], [], [])))
 
-            rc = run_generator(["-d", d])
+            self.assertEqual(run_generator(["-d", d], fake_nodes=nonodes), 0)
 
-            self.assertEqual(rc, 0)
-            self.assertFalse(legacy.exists(), "legacy monolithic CDI was not removed")
-            # The per-class files use a different name and must still be written.
-            self.assertTrue((cdi_dir / "qualcomm-gpu.json").is_file())
+            self.assertFalse(stale.exists(), "stale spec was not removed")
 
-    def test_legacy_monolithic_cdi_preserved_on_dry_run(self):
-        # A dry run reports what it would remove but must not touch the file.
+    def test_a_spec_this_tool_did_not_write_is_left_alone(self):
+        # Only this tool's own annotation marks a file as ours to remove, so a
+        # spec dropped in by hand or by another generator stays put even when
+        # its name is one we would write.
+        nonodes = dict.fromkeys(FAKE_NODES, [])
+        foreign = '{"cdiVersion": "0.7.0", "kind": "qualcomm.com/gpu"}'
         with tempfile.TemporaryDirectory() as d:
             cdi_dir = Path(d) / "run" / "cdi"
             cdi_dir.mkdir(parents=True)
-            legacy = cdi_dir / "qualcomm.json"
-            legacy.write_text("{}")
+            theirs = cdi_dir / "qualcomm-gpu.json"
+            theirs.write_text(foreign)
 
-            rc = run_generator(["-d", d, "-n"])
+            self.assertEqual(run_generator(["-d", d], fake_nodes=nonodes), 0)
 
-            self.assertEqual(rc, 0)
-            self.assertTrue(legacy.exists(), "dry run must not remove the legacy CDI")
+            self.assertEqual(theirs.read_text(), foreign)
+
+    def test_a_dry_run_removes_nothing(self):
+        # -n reports what it would write and remove; the output directory is
+        # left exactly as it was found, a stale spec included.
+        nonodes = dict.fromkeys(FAKE_NODES, [])
+        with tempfile.TemporaryDirectory() as d:
+            cdi_dir = Path(d) / "run" / "cdi"
+            cdi_dir.mkdir(parents=True)
+            stale = cdi_dir / "qualcomm-gpu.json"
+            stale.write_text(json.dumps(gen.build_cdi_spec("gpu", [], [], [])))
+            before = stale.read_text()
+
+            self.assertEqual(run_generator(["-d", d, "-n"],
+                                           fake_nodes=nonodes), 0)
+
+            self.assertEqual([p.name for p in cdi_dir.iterdir()],
+                             ["qualcomm-gpu.json"])
+            self.assertEqual(stale.read_text(), before)
+
+    def test_a_dry_run_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(run_generator(["-d", d, "-n"]), 0)
+            self.assertFalse((Path(d) / "run" / "cdi").exists())
+
+    def test_classes_leaves_the_specs_it_was_not_asked_for_alone(self):
+        # A class left out of --classes is not written and not removed either,
+        # so a run scoped to one class cannot clear the specs another run
+        # generated. Only a class the run was asked for is reconsidered.
+        nonodes = dict.fromkeys(FAKE_NODES, [])
+        others = ["qualcomm-%s.json" % c
+                  for c in gen.known_classes if c != "fastrpc-cdsp"]
+        with tempfile.TemporaryDirectory() as d:
+            cdi_dir = Path(d) / "run" / "cdi"
+            cdi_dir.mkdir(parents=True)
+            for filename in others:
+                (cdi_dir / filename).write_text(
+                    json.dumps(gen.build_cdi_spec("gpu", [], [], [])))
+
+            self.assertEqual(
+                run_generator(["-d", d, "--classes", "fastrpc-cdsp"],
+                              fake_nodes=nonodes), 0)
+
+            kept = sorted(p.name for p in cdi_dir.glob("*.json"))
+            self.assertEqual(kept, sorted(others))
 
     def _spec(self, destdir, filename):
         return json.loads((Path(destdir) / "run" / "cdi" / filename).read_text())
@@ -426,7 +609,7 @@ class StructuralTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(run_generator(["-d", d]), 0)
             spec = self._spec(d, "qualcomm-v4l2.json")
-            self.assertNotIn("additionalGids", spec["containerEdits"])
+            self.assertNotIn("additionalGids", spec.get("containerEdits", {}))
 
     def test_gid_override_reaches_additional_gids(self):
         # --gid is what names a group for a path that has none of its own.

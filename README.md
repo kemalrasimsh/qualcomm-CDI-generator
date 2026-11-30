@@ -207,7 +207,6 @@ INFO: Group for 'fastrpc-adsp' nodes: 1000
 INFO: Generating CDI entries for 'fastrpc-adsp' with 1 node(s)
 INFO: Detected Arduino Monza from devicetree
 INFO: Found 14 nodes for pattern /usr/share/*/*/*/*/dsp/
-WARNING: Old style monolithic CDI detected, removing /run/cdi/qualcomm.json
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-gpu.json
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-v4l2.json
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-dmaheap.json
@@ -354,7 +353,59 @@ INFO: Completed Qualcomm CDI generation
 
 The tool writes one JSON file per device class. Each file has a `kind` matching its class (e.g. `qualcomm.com/gpu`). The `fastrpc` files additionally include bind-mounts for Hexagon DSP firmware found under `/usr/share/*/*/*/*/dsp/` and the devicetree model string, since those binaries are tightly coupled to the in-kernel firmware loader.
 
-Example `qualcomm-gpu.json`:
+Each `containerEdits` field is emitted only when it has something in it, so a
+class that mounts nothing, sets no variable and grants no group carries no
+`containerEdits` at all rather than an empty one.
+
+#### The generated-file note
+
+JSON has no comment syntax, so the "this file was generated" header rides in the
+spec's own `annotations` map, emitted between `kind` and `devices` where the
+comment would have gone:
+
+```json
+  "annotations": {
+    "qualcomm.com/generated-by": "qualcomm-cdi-generator",
+    "qualcomm.com/generated-note": "This file is generated from the devices discovered on this host. ..."
+  },
+```
+
+The keys are qualified with the vendor so they read like the `kind` they sit next
+to and cannot collide with another tool's metadata on the same spec. CDI defines
+`annotations` as specific to itself and not affecting container metadata, so the
+note describes the file to whoever reads it and never reaches the workload.
+
+Only fields the CDI `Spec` struct declares may be emitted. The runtimes
+unmarshal these files with unknown fields disallowed and reject the whole spec on
+the first key they do not recognise, which costs the container every device in
+that class. That is why the note goes here rather than in a field of our own.
+
+No timestamp or hostname is recorded, so two runs that probe the same devices
+produce byte-identical files and a diff after an upgrade or a hardware change
+shows only what actually changed.
+
+#### How the files are written
+
+Each spec is written to a `.tmp` file in the same directory and moved onto its
+final name with `os.replace()`, which is atomic within a filesystem. A runtime
+watching `/run/cdi` therefore sees the previous spec or the new one and never a
+half-written file. The rename is followed by an `fsync()` of the directory, so a
+boot-time run survives a power cut with the directory entry intact.
+
+The files are written formatted — two-space indentation, one trailing newline —
+so they can be read and diffed in place on target when a board does not expose
+what was expected. Runtimes parse this identically to a compact spec.
+
+A class whose devices have gone away has its spec **removed** rather than left
+behind advertising devices that are not there. Only a file carrying this tool's
+own `generated-by` annotation is removed, so a spec dropped into `/run/cdi` by
+hand or by another generator is left alone even when its name is one this tool
+would write, and nothing is removed under `--dry-run`. A class left out of
+`--classes` is neither written nor removed: a run scoped to one class cannot
+clear the specs another run generated.
+
+Example `qualcomm-gpu.json` (the `annotations` map is omitted here for brevity;
+every generated file carries it):
 ```json
 {
   "cdiVersion": "0.7.0",
@@ -379,6 +430,9 @@ Example `qualcomm-gpu.json`:
   }
 }
 ```
+
+The short arrays are folded onto one line above for brevity; the generator puts
+each element on its own line.
 
 Access is expressed by `additionalGids` alone (see [Group
 access](#group-access)); there are no `hooks` in any generated file.
